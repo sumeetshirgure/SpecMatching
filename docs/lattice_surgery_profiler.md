@@ -243,8 +243,11 @@ weaker. With component labels, all seams go in one layer, and only spanning chai
 ### 4.4 State placement and communication
 
 Each cube's solver state lives in its own arena. A seam fusion reads the seam components' state
-from both cubes. The profiler models the transfer cost as `--link-ns` per transferred defect
-(default 0) and logs the number of defects moved, so that a link model can be applied afterwards.
+from both cubes. The profiler charges each transfer `--link-fixed-ns` per message plus `--link-ns`
+per transferred defect (defaults 200 ns and 2 ns: separate chips joined by a few serial lanes), and
+logs the number of defects moved and messages charged (`n_moved_defects`, `n_link_msgs`). The
+paper's numbers use `--link-ns 0 --link-fixed-ns 0`. The full list of what is charged is in the
+"link model" section of the profiler's header.
 
 ### 4.5 Truncation is per component
 
@@ -453,8 +456,8 @@ The fallback core preloads `G_i` plus a slab `P_i ⊇ B_i` of each neighbour, wi
 - **Extending `Ω`** is unmasking, plus recomputing the outer-layer flag for the newly unmasked
   nodes and their neighbours. Both are local.
 - **Extending `Ω` past `P_i`** would be a hand-off to the neighbour's fallback core in hardware.
-  The profiler keeps going on the full `G`, logs the event as a `handoff`, and charges
-  `--link-ns` per node moved.
+  The profiler keeps going on the full `G`, logs the event as a `handoff`, and charges one
+  message plus `--link-ns` per node moved.
 
 ### 7.4 Obstacles as per-shot boundary edges
 
@@ -497,12 +500,12 @@ This follows `fusion_lb_profiler`'s `fusion_k_core_model`:
   manager, `k` solvers and one fallback; plus the global manager. The per-shot latency is the
   makespan of that schedule.
 - **Dependencies** are the job graph of §8.3. Each job's start time is the maximum of its
-  dependencies' end times and its core's free time, plus `--link-ns` per transferred defect when
-  the job reads another cube's state.
+  dependencies' end times and its core's free time, plus `--link-fixed-ns` per message and
+  `--link-ns` per transferred defect when the job reads another cube's state.
 - **Fallbacks run every shot**, from `t = 0` on their own cores, as in the real design. Their
   measured time is always logged, even when the result is unused.
-- **The same caveats as `fusion_lb_profiler`**: transfer cost is zero unless `--link-ns` is set;
-  the warm-cache effect of running jobs back to back is not modelled; nothing outside a timed
+- **The same caveats as `fusion_lb_profiler`**, except transfers: they are charged by default
+  (`--link-ns 0 --link-fixed-ns 0` turns that off); the warm-cache effect of running jobs back to back is not modelled; nothing outside a timed
   region is on the critical path. That covers edge-list construction (the accelerator stand-in),
   instance resets, the `--verify` reference and output writing.
 
@@ -538,7 +541,7 @@ row, so the extension count and its cost can be read from the job log.
 lattice_surgery_profiler --N 2,4,8 --k 4,7 --d 17,25 --p 1e-3 --T 2
                          [--W 2] [--orientation long,short] [--seam-gap 0|1]
                          [--merge-init on|off] [--shots S] [--warmup 1000] [--seed SEED]
-                         [--preload-width W'] [--accel-ns 0] [--link-ns 0]
+                         [--preload-width W'] [--accel-ns 0] [--link-ns 2] [--link-fixed-ns 200]
                          [--sort] [--verify] [--check-determinism] [--jobs-log all|sample|none]
                          [--out DIR]
 ```
@@ -561,9 +564,9 @@ lattice_surgery_profiler --N 2,4,8 --k 4,7 --d 17,25 --p 1e-3 --T 2
 - The circuit generator call (§2.1), the cube assignment rule, and the detector count of each cube.
 - `w_p`, `w_min`, `w_max` and the number of distinct weights of the DEM, and `T`, `W`, and the
   preload width in float and integer units.
-- The modelled core count `N·(k + 2) + 1`, `--accel-ns`, `--link-ns`, and the spare-pool size
+- The modelled core count `N·(k + 2) + 1`, `--accel-ns`, `--link-ns`, `--link-fixed-ns`, and the spare-pool size
   (§7.2).
-- The model choices: one thread, simulated schedule, zero transfer cost unless set, evicting
+- The model choices: one thread, simulated schedule, the link model's charges, evicting
   truncated components.
 - The result of the offline convexity check (§9.2) for each cube.
 
@@ -721,8 +724,10 @@ Items 2–5 are the only edits to vendored files.
 5. **Streaming (timelike seams).** A seam to a window that has not yet arrived can't be fused. The
    rule would be to commit a component once it no longer touches a future seam. That needs a
    left-deep schedule in time, and is a separate experiment.
-6. **Real hardware link latency** between cubes is unknown. `--link-ns` and `n_moved_defects` let
-   it be applied afterwards.
+6. **Real hardware link latency** between cubes is unknown. The defaults (200 ns per message,
+   2 ns per item) are an engineering estimate for separate chips, not a measurement; sweep
+   `--link-ns` and `--link-fixed-ns` to see how much the results depend on them. Contention on a
+   link is not modelled.
 
 ---
 
