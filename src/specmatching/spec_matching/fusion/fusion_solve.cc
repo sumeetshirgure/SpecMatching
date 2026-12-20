@@ -350,6 +350,81 @@ pm::MatchingResult extract_root(
     return extract_root_impl<true>(mwpm, defects, count, boundary_is_virtual, &cap_matched);
 }
 
+size_t find_cap_matches(
+    const pm::Mwpm& mwpm,
+    const uint32_t* defects,
+    size_t count,
+    const uint8_t* boundary_is_virtual,
+    std::vector<uint32_t>& members_out) {
+    const pm::DetectorNode* base = mwpm.flooder.graph.nodes.data();
+    size_t regions = 0;
+    for (size_t i = 0; i < count; i++) {
+        const pm::DetectorNode& node = mwpm.flooder.graph.nodes[defects[i]];
+        const pm::GraphFillRegion* region = node.region_that_arrived_top;
+        if (region == nullptr || region->match.region != nullptr || region->match.edge.loc_from == nullptr)
+            continue;
+        uint32_t holder = (uint32_t)(region->match.edge.loc_from - base);
+        if (!boundary_is_virtual[holder])
+            continue;
+        members_out.push_back(defects[i]);
+        if (holder == defects[i])
+            regions++;
+    }
+    return regions;
+}
+
+namespace {
+
+void insert_half_edge(pm::DetectorNode& node, pm::DetectorNode* far, pm::weight_int weight, pm::obs_int obs_mask) {
+    size_t first = !node.neighbors.empty() && node.neighbors[0] == nullptr ? 1 : 0;
+    auto at = std::lower_bound(node.neighbors.begin() + first, node.neighbors.end(), far);
+    assert((at == node.neighbors.end() || *at != far) && "inserting an edge that is already in the adjacency");
+    size_t k = (size_t)(at - node.neighbors.begin());
+    node.neighbors.insert(at, far);
+    node.neighbor_weights.insert(node.neighbor_weights.begin() + k, weight);
+    node.neighbor_observables.insert(node.neighbor_observables.begin() + k, obs_mask);
+    node.neighbor_implied_weights.insert(node.neighbor_implied_weights.begin() + k, {});
+}
+
+}  // namespace
+
+void insert_edge(pm::Mwpm& mwpm, uint32_t u, uint32_t v, pm::weight_int weight, pm::obs_int obs_mask) {
+    assert(mwpm.flooder.edge_mask == nullptr && "inserting an edge under a live edge mask");
+    pm::MatchingGraph& graph = mwpm.flooder.graph;
+    insert_half_edge(graph.nodes[u], &graph.nodes[v], weight, obs_mask);
+    insert_half_edge(graph.nodes[v], &graph.nodes[u], weight, obs_mask);
+}
+
+bool shell_feasibility_holds(const pm::Mwpm& mwpm, const uint32_t* defects, size_t count, const char** failure_out) {
+    const pm::MatchingGraph& graph = mwpm.flooder.graph;
+    pm::cumulative_time_int now = mwpm.flooder.queue.cur_time;
+    auto fail = [&](const char* why) {
+        if (failure_out != nullptr)
+            *failure_out = why;
+        return false;
+    };
+    for (size_t i = 0; i < count; i++) {
+        const pm::DetectorNode& node = graph.nodes[defects[i]];
+        pm::cumulative_time_int rad1 = node.local_radius().get_distance_at_time(now);
+        if (rad1 < 0)
+            return fail("a defect's dual is negative");
+        for (size_t k = 0; k < node.neighbors.size(); k++) {
+            const pm::DetectorNode* neighbor = node.neighbors[k];
+            pm::cumulative_time_int weight = node.neighbor_weights[k];
+            if (neighbor == nullptr) {
+                if (rad1 > weight)
+                    return fail("a boundary slot (cap) has negative slack");
+                continue;
+            }
+            if (node.has_same_owner_as(*neighbor))
+                continue;
+            if (rad1 + neighbor->local_radius().get_distance_at_time(now) > weight)
+                return fail("an edge has negative slack after a shell step");
+        }
+    }
+    return true;
+}
+
 bool feasibility_holds(
     const FusionInstance& fusion, const uint32_t* defects, size_t count, const char** failure_out) {
     const pm::Mwpm& mwpm = *fusion.mwpm;
