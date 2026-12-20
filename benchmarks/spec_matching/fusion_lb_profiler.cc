@@ -38,11 +38,41 @@
 /// slot, which at a root can only be the cap. The defects holding those matches are what a later
 /// shell step would raise to a larger cap; their count is `n_cap_matched`.
 ///
-/// The stock-PyMatching fallback core is gone from the model. An escalated shot has no exact
-/// answer in this binary: its `sparse_k` is the time at which escalation is *known* (every job has
-/// run), which is when a shell step would start. `agg.json` keeps the two populations apart
-/// (`sparse_k` over certified shots, `sparse_k_escalated` over escalated ones). The stock decode on
-/// `G` survives only as an **untimed** exactness reference under `--verify`.
+/// The stock-PyMatching fallback core is gone from the model. The stock decode on `G` survives only
+/// as an **untimed** exactness reference under `--verify`. `agg.json` keeps the two populations
+/// apart: `sparse_k` over shots certified at `T`, `sparse_k_escalated` over escalated ones.
+///
+/// ## Shell steps
+///
+/// An escalated shot is finished by **shell steps** on the same shared instance, not by a second
+/// decoder. A step raises the cap of a set `S` of stuck defects from `c(u)` to `c(u) + step`
+/// (`--shell-step`, in lattice edge weights) and, first, inserts every edge that the larger caps can
+/// make tight and `H` does not already have: `d(u, v) <= c'(u) + c'(v)` for `u` in `S`, and the real
+/// boundary when it is within `c'(u)`. Those edges are all longer than the old cap sum, so the
+/// released state is dual-feasible, and blossom resumes from it. The certificate is the same with
+/// per-defect caps: no region matched through a virtual slot means the matching is optimal on `G`.
+///
+///  - **The certificate is read before extraction, without destroying anything**
+///    (`fus::find_cap_matches`). A certified root is extracted at once, as before. An escalated root
+///    is kept, joins the *shell group*, and the members of its cap-matched regions become sources.
+///  - **`DIJKSTRA(u)`** runs on a **fallback core** (`--fallback-cores`, not counted in `k`), on
+///    `G` alone: a bounded sweep from `u` to `c'(u) + max c + step` over a flat CSR copy of `G`,
+///    with a bucket queue of width `w_min(G)`, emitting the candidate edges of the shell band. No
+///    ball table is read: the tables live with the preprocessor, and the fallback core is not
+///    allowed their access latency.
+///  - **`PREDICT`** runs on a fallback core **at time zero**, from `H`'s edge list: a defect with no
+///    edge and no real boundary in `H` must escalate and is its own source, so its Dijkstra starts
+///    before `PRE` has finished.
+///  - **`SHELL_FUSE`** waits at a barrier for every extraction and every Dijkstra in flight, then
+///    drops the (by then all-zero) edge mask, inserts the step's edges in sorted adjacency
+///    position (`fus::insert_edge`), raises the caps and releases the cap matches. A certified root
+///    that a new edge reaches has already been extracted, so it rejoins **cold**: its defects are
+///    re-injected and its result is dropped. Then blossom resumes, and an `EXTRACT` of the group
+///    re-reads the certificate: certified, or the sources of the next step.
+///  - `--max-shell-rounds` bounds the steps; a shot that runs out is counted `unresolved`.
+///    `--max-shell-rounds 0` turns shells off: escalation is only detected.
+///
+/// Under `--verify`, every shell-resolved shot's weight is checked against stock PyMatching on `G`.
 ///
 /// ## Execution and memory model — `fusion_k_core_model`
 ///
@@ -164,8 +194,11 @@
 ///   [ DISPATCH ]  on the manager core, once per assigned job: the ready-heap pop and the core pick
 ///   [ LEAF(i) ]   build_piece(i) then solve_piece(i), two regions   on one solver core
 ///   [ FUSE(p) ]   fuse(p)                                                   on a solver core
-///   [ EXTRACT(r) ] extract(r), and the certificate: which regions hold a cap match
-///                                                          on r's core, no dispatch charged
+///   [ EXTRACT(r) ] the certificate, then extract(r) if it holds    on r's core, no dispatch charged
+///   [ PREDICT ]   isolated defects with no boundary, from H's edge list    on a fallback core, at t = 0
+///   [ DIJKSTRA(u) ] one source's shell sweep on G                          on a fallback core
+///   [ SHELL_FUSE ] insert, raise caps, release, re-inject cold roots, resume   on a solver core
+///   [ EXTRACT(group) ] the group's certificate, then its extraction        on the step's core
 ///   [ COMBINE ]   XOR of root observable masks, sum of root weights         on the manager core
 ///     the monolithic and stock-on-G cross-checks under --verify                    NOT timed
 ///     abandon_shot / reset_for_next_shot                                           NOT timed
@@ -185,6 +218,7 @@
 ///
 ///   fusion_lb_profiler [--d 5,7,9] [--p 1e-3] [--T 1.5,2] [--k 2,4,8] [--alpha 1]
 ///                      [--shots N] [--warmup 1000] [--seed S] [--verify]
+///                      [--shell-step 1] [--max-shell-rounds 16] [--fallback-cores 1]
 ///                      [--check-determinism] [--out DIR]
 ///
 /// Writes one `shots_d{d}_p{p}_T{T}_k{k}.csv` per cell, plus `agg.json` and `run.log`, to `--out`.
@@ -268,6 +302,14 @@ struct Options {
     bool sort_edges = false;
     bool verify = false;
     bool check_determinism = false;
+    /// How far one shell step raises a stuck defect's cap, in lattice edge weights: `T -> T + step`.
+    double shell_step = 1.0;
+    /// Shell steps allowed per shot before the shot is reported unresolved. `0` turns shells off:
+    /// escalation is then only *detected*, which is the behaviour of the cap-as-boundary change
+    /// before shells existed.
+    size_t max_shell_rounds = 16;
+    /// Cores that run the shell Dijkstra. They are not solver cores and do not count towards `k`.
+    size_t fallback_cores = 1;
     std::string out_dir = "benchmarks/spec_matching/results/fusion_lb_profiler";
 };
 
@@ -302,6 +344,12 @@ Options parse_options(int argc, char** argv) {
             options.verify = true;
         } else if (flag == "--check-determinism") {
             options.check_determinism = true;
+        } else if (flag == "--shell-step") {
+            options.shell_step = std::stod(next());
+        } else if (flag == "--max-shell-rounds") {
+            options.max_shell_rounds = std::stoul(next());
+        } else if (flag == "--fallback-cores") {
+            options.fallback_cores = std::stoul(next());
         } else if (flag == "--out" || flag == "--out-dir") {
             options.out_dir = next();
         } else {
@@ -331,6 +379,10 @@ Options parse_options(int argc, char** argv) {
     }
     if (!(options.alpha > 0))
         throw std::invalid_argument("--alpha must be positive");
+    if (!(options.shell_step > 0))
+        throw std::invalid_argument("--shell-step must be positive");
+    if (options.fallback_cores == 0)
+        throw std::invalid_argument("--fallback-cores must be positive");
     std::sort(options.core_counts.begin(), options.core_counts.end());
     options.core_counts.erase(
         std::unique(options.core_counts.begin(), options.core_counts.end()), options.core_counts.end());
@@ -589,12 +641,22 @@ struct Cut {
 // §5. The simulated schedule.
 // ---------------------------------------------------------------------------------------------
 
-enum class JobKind : uint8_t { PRE, LEAF, FUSE, EXTRACT, COMBINE };
+enum class JobKind : uint8_t { PRE, LEAF, FUSE, EXTRACT, COMBINE, DIJKSTRA, SHELL_FUSE, PREDICT };
+
+/// `Job::node` of the `EXTRACT` that certifies (or escalates again) the shell group after a
+/// `SHELL_FUSE`, as opposed to one root of the fusion forest.
+constexpr uint32_t GROUP_NODE = UINT32_MAX - 1;
 
 struct Job {
     JobKind kind{JobKind::LEAF};
-    /// Tree node for `LEAF`/`FUSE`/`EXTRACT`; unused otherwise.
+    /// Tree node for `LEAF`/`FUSE`/`EXTRACT` (or `GROUP_NODE`); the source defect for `DIJKSTRA`.
     uint32_t node{NONE};
+    /// `EXTRACT` that found cap matches: the slice of `CellRunner::round_sources` it added, one
+    /// `DIJKSTRA` job each.
+    uint32_t spawn_begin{0};
+    uint32_t spawn_end{0};
+    /// Runs on a fallback core rather than a solver core.
+    bool on_fallback{false};
     uint64_t priority{0};
     uint32_t pending{0};
     /// The dependency that finished last, i.e. the one that set `ready`.
@@ -630,9 +692,23 @@ struct ShotMeasurement {
     /// produces). 1 = a leaf, 2 = a fusion left an alternating tree standing: impossible when every
     /// defect has a boundary slot, and counted rather than asserted so a regression shows up.
     uint8_t escalation_site{0};
-    /// Regions matched to the boundary through a virtual slot, over all roots: the defects a shell
-    /// step would have to raise. Zero on a certified shot.
+    /// Defects of regions matched to the boundary through a virtual slot, over all roots, at the
+    /// first certificate check: the first shell step's sources. Zero on a certified shot.
     uint32_t n_cap_matched{0};
+    /// Shell steps run (0 on a shot certified at `T`), and whether the shot ran out of them
+    /// (`--max-shell-rounds`) with a cap match still standing — the only shot without an exact answer.
+    uint8_t shell_rounds{0};
+    uint8_t unresolved{0};
+    /// Over all shell steps: Dijkstra sources, shell edges inserted, certified roots that a shell
+    /// edge reached after they had been extracted (re-solved cold) and their defects, and `G` nodes
+    /// the Dijkstras settled.
+    uint32_t n_shell_sources{0};
+    /// Of those, raised because `PREDICT` saw an odd root with no real boundary.
+    uint32_t n_predicted{0};
+    uint32_t n_shell_edges{0};
+    uint32_t n_cold_roots{0};
+    uint32_t n_cold_defects{0};
+    uint64_t settled_dijkstra{0};
     uint32_t n_pieces{0};
     uint32_t largest_piece{0};
     uint32_t n_refused{0};
@@ -656,12 +732,17 @@ struct ShotMeasurement {
     uint64_t ticks_fuse_sum{0};
     uint64_t ticks_extract_max{0};
     uint64_t ticks_combine{0};
+    uint64_t ticks_dijkstra_sum{0};
+    uint64_t ticks_dijkstra_max{0};
+    uint64_t ticks_shell_fuse_sum{0};
 
     uint64_t cp_manager{0};
     uint64_t cp_build{0};
     uint64_t cp_leaf{0};
     uint64_t cp_fuse{0};
     uint64_t cp_extract{0};
+    uint64_t cp_dijkstra{0};
+    uint64_t cp_shell{0};
     uint64_t cp_idle{0};
     uint32_t cp_len{0};
 
@@ -718,7 +799,11 @@ struct RowArena {
                  << m.ticks_fuse_max << "," << m.ticks_fuse_sum << "," << m.ticks_extract_max << "," << m.ticks_combine
                  << "," << m.cp_manager << "," << m.cp_build << "," << m.cp_leaf << "," << m.cp_fuse << ","
                  << m.cp_extract << "," << m.cp_idle << "," << m.cp_len << "," << m.sparse_k << "," << m.n_cap_matched
-                 << "\n";
+                 << "," << (int)m.shell_rounds << "," << (int)m.unresolved << "," << m.n_shell_sources << ","
+                 << m.n_predicted << ","
+                 << m.n_shell_edges << "," << m.n_cold_roots << "," << m.n_cold_defects << "," << m.settled_dijkstra
+                 << "," << m.ticks_dijkstra_sum << "," << m.ticks_dijkstra_max << "," << m.ticks_shell_fuse_sum << ","
+                 << m.cp_dijkstra << "," << m.cp_shell << "\n";
         }
         rows_this_cell += rows.size();
         rows_total += rows.size();
@@ -768,7 +853,27 @@ struct CellAggregate {
     uint64_t escalations_cap{0};
     uint64_t cap_matched_defects{0};
 
-    /// `sparse_k` over certified shots, and over escalated ones (the time escalation is known).
+    /// Escalated shots that ran out of shell steps, and the step-count histogram over escalated
+    /// shots.
+    uint64_t unresolved{0};
+    std::vector<uint64_t> shell_rounds_hist;
+    /// Sums over the escalated, resolved shots.
+    uint64_t shell_shots{0};
+    __int128 shell_sources_sum{0};
+    __int128 predicted_sum{0};
+    __int128 shell_edges_sum{0};
+    __int128 cold_roots_sum{0};
+    __int128 cold_defects_sum{0};
+    __int128 settled_sum{0};
+    __int128 dijkstra_ticks_sum{0};
+    __int128 shell_fuse_ticks_sum{0};
+    __int128 shell_cp_dijkstra_sum{0};
+    __int128 shell_cp_shell_sum{0};
+    __int128 shell_cp_extract_sum{0};
+
+    /// `sparse_k` over shots certified at `T`, and over escalated shots. With shells on, an escalated
+    /// shot's `sparse_k` is its exact answer's latency (unresolved shots are left out); with
+    /// `--max-shell-rounds 0` it is the time escalation is known.
     TickSeries sparse_k;
     TickSeries sparse_k_escalated;
 
@@ -814,6 +919,8 @@ struct CellAggregate {
     int64_t verify_shots{0};
     /// Certified shots whose weight was checked against stock PyMatching on `G` under `--verify`.
     int64_t verify_stock_shots{0};
+    /// Escalated shots resolved by shell steps whose weight was checked against stock PyMatching.
+    int64_t verify_shell_shots{0};
     /// §8's escalation clause, counted rather than asserted; see deviation 9.
     int64_t escalation_divergence_fused_only{0};
     int64_t escalation_divergence_fused_only_in_leaf{0};
@@ -827,6 +934,13 @@ struct CellAggregate {
         escalations_in_fusion = 0;
         escalations_cap = 0;
         cap_matched_defects = 0;
+        unresolved = 0;
+        shell_rounds_hist.assign(64, 0);
+        shell_shots = 0;
+        shell_sources_sum = predicted_sum = shell_edges_sum = cold_roots_sum = cold_defects_sum = settled_sum = 0;
+        dijkstra_ticks_sum = shell_fuse_ticks_sum = 0;
+        shell_cp_dijkstra_sum = shell_cp_shell_sum = shell_cp_extract_sum = 0;
+        verify_shell_shots = 0;
         sparse_k.clear();
         sparse_k_escalated.clear();
         module_shots = 0;
@@ -920,6 +1034,50 @@ std::string stamp() {
 }
 
 /// The whole of one `(d, p, T, k)` cell's per-shot work, and the only place a clock is read.
+/// `G` as the fallback core holds it: one flat CSR, built once per `(d, p)` from the detector graph,
+/// with each node's boundary half-edge split out. The solver's `DetectorNode` keeps four vectors per
+/// node behind four pointers; the Dijkstra reads only weights, targets and masks, and reads them
+/// in sweep order, so it gets them contiguous.
+struct GraphCsr {
+    std::vector<uint32_t> off;
+    std::vector<uint32_t> nbr;
+    std::vector<uint32_t> w;
+    std::vector<pm::obs_int> obs;
+    /// The boundary half-edge's weight, or `UINT32_MAX` for none, and its mask.
+    std::vector<uint32_t> bnd_w;
+    std::vector<pm::obs_int> bnd_obs;
+    /// The lightest edge, which is the bucket width of the Dijkstra's queue.
+    uint32_t w_min{UINT32_MAX};
+
+    void build(const pm::MatchingGraph& g) {
+        size_t n = g.nodes.size();
+        off.assign(n + 1, 0);
+        nbr.clear();
+        w.clear();
+        obs.clear();
+        bnd_w.assign(n, UINT32_MAX);
+        bnd_obs.assign(n, 0);
+        const pm::DetectorNode* base = g.nodes.data();
+        for (size_t x = 0; x < n; x++) {
+            const pm::DetectorNode& node = g.nodes[x];
+            for (size_t k = 0; k < node.neighbors.size(); k++) {
+                if (node.neighbors[k] == nullptr) {
+                    if (node.neighbor_weights[k] < bnd_w[x]) {
+                        bnd_w[x] = node.neighbor_weights[k];
+                        bnd_obs[x] = node.neighbor_observables[k];
+                    }
+                    continue;
+                }
+                nbr.push_back((uint32_t)(node.neighbors[k] - base));
+                w.push_back(node.neighbor_weights[k]);
+                w_min = std::min<uint32_t>(w_min, node.neighbor_weights[k]);
+                obs.push_back(node.neighbor_observables[k]);
+            }
+            off[x + 1] = (uint32_t)nbr.size();
+        }
+    }
+};
+
 struct CellRunner {
     BallDecoder* decoder{nullptr};
     /// Stock PyMatching on `G`, used **only** as the untimed exactness reference of `--verify`.
@@ -959,13 +1117,81 @@ struct CellRunner {
     /// Job id per tree node, so a finished child can find its parent's job.
     std::vector<uint32_t> job_of_node;
     std::vector<uint32_t> extract_of_node;
-    /// Per-root extraction results, reduced by `COMBINE`.
-    std::vector<pm::MatchingResult> root_results;
     /// The defects whose virtual (cap) slot holds a boundary match at extraction, over all roots of
     /// the shot. Filled by the `EXTRACT` jobs; non-empty means the shot escalates.
     std::vector<uint32_t> cap_matched;
     /// The cap `T` as a boundary weight, set from `decoder->horizon` before every cell.
     pm::weight_int cap_weight{0};
+
+    // ---- Shell steps (see "Shell steps" in the header).
+
+    /// `--shell-step` in the flooder's units, and `--max-shell-rounds`; `0` rounds = shells off.
+    pm::weight_int shell_step{0};
+    uint32_t max_shell_rounds{0};
+    /// Fallback cores, indexed after the solver cores in `core_free`.
+    size_t fallback_cores{1};
+    /// `G`, which the fallback core's Dijkstra walks.
+    const GraphCsr* g_csr{nullptr};
+    /// Detector -> `H` index for the shot, `NONE` elsewhere. Filled with the input and cleared at
+    /// the end of the shot, both outside every timed region: it is the syndrome the fallback core
+    /// already holds.
+    std::vector<uint32_t> det_to_h;
+    /// Each defect's current cap, and the cap the step being assembled will give it. Caps only
+    /// change inside `SHELL_FUSE`, so every Dijkstra of a step reads the same `cap_of`.
+    std::vector<pm::weight_int> cap_of;
+    std::vector<pm::weight_int> cap_next;
+    pm::weight_int cap_max{0};
+    /// The sources of the step being assembled (its `S`), and their membership stamps.
+    std::vector<uint32_t> round_sources;
+    std::vector<uint32_t> round_stamp;
+    uint32_t round_epoch{0};
+    /// `PREDICT`'s "has an edge or a boundary in `H`" marks.
+    std::vector<uint8_t> round_stamp_predict;
+    uint32_t shell_round{0};
+    /// The fallback core's output for the step: candidate shell edges from each source, already
+    /// cut to the band that can be new, and each source's real boundary when it lies within the new
+    /// cap.
+    struct ShellCandidate {
+        uint32_t u;
+        uint32_t v;
+        pm::weight_int w;
+        pm::obs_int obs;
+    };
+    std::vector<ShellCandidate> candidates;
+    std::vector<pm::weight_int> found_boundary_w;
+    std::vector<pm::obs_int> found_boundary_obs;
+    /// The shell group: every escalated root, and every certified root a shell edge has reached,
+    /// merged on the shared instance. `root_in_group` is per tree node.
+    std::vector<uint8_t> root_in_group;
+    std::vector<uint32_t> group_members;
+    /// Defects of certified roots reached by this step's edges after their extraction, re-injected
+    /// at the step.
+    std::vector<uint32_t> cold_members;
+    pm::MatchingResult group_result;
+    bool group_has_result{false};
+    bool mask_dropped{false};
+    bool unresolved{false};
+    /// Per-root extraction results, by tree node, for `COMBINE`.
+    std::vector<pm::MatchingResult> root_result_of;
+    /// Scratch for one root's defects and for the certificate's report.
+    std::vector<uint32_t> root_defects;
+    std::vector<uint32_t> cap_scratch;
+    /// The fallback core's Dijkstra on `G`.
+    std::vector<uint32_t> dist;
+    std::vector<pm::obs_int> path_obs;
+    std::vector<uint32_t> dist_touched;
+    /// The Dijkstra's bucket queue: bucket `b` holds nodes reached at a distance in
+    /// `[b * w_min, (b + 1) * w_min)`; `settled_stamp` marks a node done for this sweep.
+    std::vector<std::vector<uint32_t>> buckets;
+    std::vector<uint32_t> settled_stamp;
+    uint32_t sweep_epoch{0};
+    /// The barrier in front of each `SHELL_FUSE` and of `COMBINE`: every extraction, and every
+    /// Dijkstra they spawned, has finished.
+    uint32_t gate_pending{0};
+    uint64_t gate_ready{0};
+    uint32_t gate_from{NONE};
+    uint32_t combine_job{NONE};
+    ShotMeasurement* current{nullptr};
 
     /// The stock reference's output buffer under `--verify`.
     std::vector<uint8_t> obs_bytes;
@@ -988,21 +1214,39 @@ struct CellRunner {
 
     void configure(size_t n_max, size_t num_observables, size_t k_max) {
         obs_bytes.assign(std::max<size_t>(1, num_observables), 0);
-        core_free.assign(k_max, 0);
-        core_last_job.assign(k_max, NONE);
+        core_free.assign(k_max + fallback_cores, 0);
+        core_last_job.assign(k_max + fallback_cores, NONE);
         edge_obs.reserve(INITIAL_EDGE_CAPACITY);
         built.assign(n_max, 0);
         build_scratch.reserve(n_max, 4 * INITIAL_EDGE_CAPACITY);
         cross_index_lo.reserve(INITIAL_EDGE_CAPACITY);
         cross_index_hi.reserve(INITIAL_EDGE_CAPACITY);
-        jobs.reserve(4 * n_max + 8);
-        ready_heap.reserve(4 * n_max + 8);
+        jobs.reserve(6 * n_max + 64);
+        ready_heap.reserve(6 * n_max + 64);
         job_of_node.assign(2 * n_max + 1, NONE);
         extract_of_node.assign(2 * n_max + 1, NONE);
-        root_results.reserve(n_max);
         all_defects.reserve(n_max);
         walk_stack.reserve(2 * n_max + 2);
-        manager_chain.reserve(4 * n_max + 8);
+        manager_chain.reserve(6 * n_max + 64);
+        det_to_h.assign(n_max, NONE);
+        cap_of.assign(n_max, 0);
+        cap_next.assign(n_max, 0);
+        round_sources.reserve(n_max);
+        round_stamp.assign(n_max, 0);
+        round_stamp_predict.assign(n_max, 0);
+        candidates.reserve(INITIAL_EDGE_CAPACITY);
+        found_boundary_w.assign(n_max, WEIGHT_INF);
+        found_boundary_obs.assign(n_max, 0);
+        root_in_group.assign(2 * n_max + 1, 0);
+        group_members.reserve(n_max);
+        cold_members.reserve(n_max);
+        root_result_of.assign(2 * n_max + 1, pm::MatchingResult());
+        root_defects.reserve(n_max);
+        cap_scratch.reserve(n_max);
+        dist.assign(n_max, UINT32_MAX);
+        path_obs.assign(n_max, 0);
+        dist_touched.reserve(n_max);
+        settled_stamp.assign(n_max, 0);
     }
 
     /// Total capacity across every buffer a measured shot could make grow, split three ways so that
@@ -1031,9 +1275,11 @@ struct CellRunner {
         out.solver = shared->grow_events;
         out.own = (uint64_t)edge_obs.capacity() + built.capacity() + build_scratch.capacity_signature() +
                   cross_index_lo.capacity() + cross_index_hi.capacity() + jobs.capacity() + ready_heap.capacity() +
-                  root_results.capacity() + all_defects.capacity() + walk_stack.capacity() +
+                  all_defects.capacity() + walk_stack.capacity() +
                   manager_chain.capacity() + refused_slot.capacity() + fusion->mask.capacity_signature() +
-                  cut->capacity_signature();
+                  cut->capacity_signature() + round_sources.capacity() + candidates.capacity() +
+                  group_members.capacity() + cold_members.capacity() + root_defects.capacity() +
+                  cap_scratch.capacity() + dist_touched.capacity() + buckets.capacity();
         return out;
     }
 
@@ -1538,6 +1784,337 @@ struct CellRunner {
     }
 
     // -----------------------------------------------------------------------------------------
+    // Shell steps.
+    // -----------------------------------------------------------------------------------------
+
+    /// One root's defects, gathered once so the certificate and the extraction walk the same list.
+    void gather_root(uint32_t root, std::vector<uint32_t>& out) {
+        Cut& c = *cut;
+        walk_stack.clear();
+        walk_stack.push_back(root);
+        while (!walk_stack.empty()) {
+            uint32_t at = walk_stack.back();
+            walk_stack.pop_back();
+            if (at < c.n_pieces) {
+                out.insert(out.end(), c.piece_members.begin() + c.piece_offsets[at],
+                           c.piece_members.begin() + c.piece_offsets[at + 1]);
+                continue;
+            }
+            walk_stack.push_back(c.tree_child1[at]);
+            walk_stack.push_back(c.tree_child0[at]);
+        }
+    }
+
+    /// Adds the members of cap-matched regions to the step being assembled; each gets the cap
+    /// `cap_of + step`.
+    void add_sources(const std::vector<uint32_t>& members) {
+        for (uint32_t u : members) {
+            if (round_stamp[u] == round_epoch)
+                continue;
+            round_stamp[u] = round_epoch;
+            cap_next[u] = cap_of[u] + shell_step;
+            found_boundary_w[u] = WEIGHT_INF;
+            round_sources.push_back(u);
+        }
+    }
+
+    inline bool in_round(uint32_t v) const {
+        return round_stamp[v] == round_epoch;
+    }
+
+    /// `EXTRACT` of one root. The certificate is read first and without touching the state; a
+    /// certified root is extracted at once, an escalated one is kept, joins the shell group, and its
+    /// cap-matched defects become sources of the next step.
+    void check_and_extract_root(uint32_t root, Job& job) {
+        Cut& c = *cut;
+        root_defects.clear();
+        gather_root(root, root_defects);
+        cap_scratch.clear();
+        fus::find_cap_matches(
+            shared->mwpm, root_defects.data(), root_defects.size(), c.via_dummy.data(), cap_scratch);
+        if (cap_scratch.empty()) {
+            root_result_of[root] = fus::extract_root(shared->mwpm, root_defects.data(), root_defects.size());
+            return;
+        }
+        root_in_group[root] = 1;
+        group_members.insert(group_members.end(), root_defects.begin(), root_defects.end());
+        current->n_cap_matched += (uint32_t)cap_scratch.size();
+        job.spawn_begin = (uint32_t)round_sources.size();
+        add_sources(cap_scratch);
+        job.spawn_end = (uint32_t)round_sources.size();
+    }
+
+    /// `EXTRACT` of the shell group after a step: certified, or the sources of the next step, or —
+    /// out of steps — unresolved.
+    void check_and_extract_group(Job& job) {
+        Cut& c = *cut;
+        cap_scratch.clear();
+        fus::find_cap_matches(
+            shared->mwpm, group_members.data(), group_members.size(), c.via_dummy.data(), cap_scratch);
+        if (cap_scratch.empty()) {
+            group_result = fus::extract_root(shared->mwpm, group_members.data(), group_members.size());
+            group_has_result = true;
+            return;
+        }
+        if (shell_round >= max_shell_rounds) {
+            unresolved = true;
+            return;
+        }
+        job.spawn_begin = (uint32_t)round_sources.size();
+        add_sources(cap_scratch);
+        job.spawn_end = (uint32_t)round_sources.size();
+    }
+
+    /// `DIJKSTRA(u)`, on a fallback core: a bounded Dijkstra on `G` from `u`'s detector.
+    ///
+    /// Every pair this step can add has `u` as an endpoint in `S` and `d(u, v) <= c'(u) + c'(v)`,
+    /// with `c'(v) <= cap_of[v] + step`; every pair already present has `d <= cap_of[u] + cap_of[v]`.
+    /// So a defect `v` settled at `d` is a candidate exactly when `cap_of[u] + cap_of[v] < d <=
+    /// c'(u) + cap_of[v] + step`, and the sweep can stop at `c'(u) + cap_max + step`. Whether `v`
+    /// is itself in `S` — which another root's certificate may not have decided yet — is settled at
+    /// the `SHELL_FUSE`, which reads the final `S`.
+    ///
+    /// The queue is a bucket queue of width `w_min`, the lightest edge of `G` (Dial's algorithm with
+    /// wide buckets). It is exact: a relaxation adds at least `w_min`, so nothing in a bucket can
+    /// improve anything else in the same bucket, and by the time a bucket is reached every node in it
+    /// already holds its final distance. A push is an append and a pop is a read, which is what the
+    /// binary heap this replaced spent most of its time on: `G`'s mean degree is about 11, so a
+    /// settled node costs about eleven pushes.
+    void shell_dijkstra(uint32_t u) {
+        const GraphCsr& g = *g_csr;
+        const BallGraph& h = decoder->arena.graph;
+        uint32_t c_new_u = cap_next[u];
+        uint32_t c_old_u = cap_of[u];
+        uint32_t step = shell_step;
+        uint32_t limit = c_new_u + cap_max + step;
+        uint32_t src = (uint32_t)h.h_to_det[u];
+        uint32_t width = std::max<uint32_t>(1, g.w_min);
+        size_t n_buckets = (size_t)(limit / width) + 1;
+        if (buckets.size() < n_buckets)
+            buckets.resize(n_buckets);
+        for (size_t b = 0; b < n_buckets; b++)
+            buckets[b].clear();
+        sweep_epoch++;
+
+        for (uint32_t t : dist_touched)
+            dist[t] = UINT32_MAX;
+        dist_touched.clear();
+        dist[src] = 0;
+        path_obs[src] = 0;
+        dist_touched.push_back(src);
+        buckets[0].push_back(src);
+        uint32_t best_boundary = UINT32_MAX;
+        pm::obs_int best_boundary_obs = 0;
+        uint64_t settled = 0;
+        for (size_t b = 0; b < n_buckets; b++) {
+            // Relaxations from bucket `b` land in `b + 1` or later, so this bucket does not grow
+            // while it is walked.
+            std::vector<uint32_t>& bucket = buckets[b];
+            for (size_t at = 0; at < bucket.size(); at++) {
+                uint32_t x = bucket[at];
+                if (settled_stamp[x] == sweep_epoch)
+                    continue;
+                settled_stamp[x] = sweep_epoch;
+                uint32_t d = dist[x];
+                settled++;
+                pm::obs_int ox = path_obs[x];
+                uint32_t v = det_to_h[x];
+                if (v != NONE && v != u) {
+                    uint32_t c_v = cap_of[v];
+                    if (d > c_old_u + c_v && d <= c_new_u + c_v + step)
+                        candidates.push_back(ShellCandidate{u, v, (pm::weight_int)d, ox});
+                }
+                uint32_t bw = g.bnd_w[x];
+                if (bw != UINT32_MAX && d + bw <= c_new_u && d + bw < best_boundary) {
+                    best_boundary = d + bw;
+                    best_boundary_obs = ox ^ g.bnd_obs[x];
+                }
+                for (uint32_t e = g.off[x]; e < g.off[x + 1]; e++) {
+                    uint32_t nd = d + g.w[e];
+                    uint32_t y = g.nbr[e];
+                    if (nd > limit || nd >= dist[y])
+                        continue;
+                    if (dist[y] == UINT32_MAX)
+                        dist_touched.push_back(y);
+                    dist[y] = nd;
+                    path_obs[y] = ox ^ g.obs[e];
+                    buckets[nd / width].push_back(y);
+                }
+            }
+        }
+        if (best_boundary != UINT32_MAX) {
+            found_boundary_w[u] = (pm::weight_int)best_boundary;
+            found_boundary_obs[u] = best_boundary_obs;
+        }
+        current->settled_dijkstra += settled;
+    }
+
+    /// `PREDICT`, on a fallback core **at time zero**, from `H`'s edge list alone — the same input the
+    /// manager receives, so it does not wait for `PRE`. A defect with no edge and no real boundary
+    /// edge in `H` is a root on its own with nothing to match but the cap: it will escalate whatever
+    /// the solve does, and it is its own source. Its Dijkstra runs while the manager and the solver
+    /// cores are still working.
+    ///
+    /// Only isolated defects. Every odd root without a boundary must escalate too, but which of its
+    /// defects holds the cap match is only known at its certificate; raising all of them is correct
+    /// (the certificate holds for any per-defect caps, as long as every edge within them is present)
+    /// but measured at about twice the Dijkstra work per escalated shot, and a worse tail, on one
+    /// fallback core.
+    void predict_sources(Job& job) {
+        const BallGraph& h = decoder->arena.graph;
+        uint32_t n = (uint32_t)h.num_nodes();
+        root_defects.clear();
+        for (uint32_t v = 0; v < n; v++)
+            round_stamp_predict[v] = 0;
+        for (const BallGraphEdge& edge : h.edges) {
+            round_stamp_predict[edge.i] = 1;
+            round_stamp_predict[edge.j] = 1;
+        }
+        for (const BallBoundaryEdge& edge : h.boundary_edges)
+            round_stamp_predict[edge.i] = 1;
+        for (uint32_t v = 0; v < n; v++)
+            if (!round_stamp_predict[v])
+                root_defects.push_back(v);
+        job.spawn_begin = (uint32_t)round_sources.size();
+        add_sources(root_defects);
+        job.spawn_end = (uint32_t)round_sources.size();
+        current->n_predicted += job.spawn_end - job.spawn_begin;
+    }
+
+    /// Pulls a certified root that a shell edge has reached into the group. Its extraction has
+    /// already run, so its defects are re-injected at the step (a cold re-solve) and its result is
+    /// dropped from `COMBINE`.
+    void join_group_cold(uint32_t root) {
+        root_in_group[root] = 1;
+        size_t before = group_members.size();
+        gather_root(root, group_members);
+        cold_members.insert(cold_members.end(), group_members.begin() + before, group_members.end());
+        current->n_cold_roots++;
+        current->n_cold_defects += (uint32_t)(group_members.size() - before);
+    }
+
+    /// `SHELL_FUSE`: one shell step on the shared instance. Inserts the step's edges, raises the
+    /// caps of `S` (releasing their cap matches), re-injects any certified root a new edge reached,
+    /// and resumes blossom.
+    TimelineStatus shell_fuse(uint32_t& released) {
+        Cut& c = *cut;
+        pm::Mwpm& mwpm = shared->mwpm;
+        // Every root has finished, so every crossing edge is unmasked and the mask is all zeros; it
+        // is dropped for the rest of the shot so that adjacency can grow (`fus::insert_edge`). The
+        // next shot's `scatter` re-points it.
+        if (!mask_dropped) {
+            mwpm.flooder.edge_mask = nullptr;
+            mwpm.flooder.edge_mask_offsets = nullptr;
+            mask_dropped = true;
+        }
+
+        // Step 1: the shell edges, cut to the final `S`. A pair with both ends in `S` is kept from
+        // its lower endpoint's sweep only.
+        for (const ShellCandidate& e : candidates) {
+            bool v_in = in_round(e.v);
+            pm::weight_int c_v = v_in ? cap_next[e.v] : cap_of[e.v];
+            if (e.w > cap_next[e.u] + c_v)
+                continue;
+            if (v_in && e.v < e.u)
+                continue;
+            fus::insert_edge(mwpm, e.u, e.v, e.w, e.obs);
+            current->n_shell_edges++;
+            uint32_t root = c.find_tree(c.piece_of[e.v]);
+            if (!root_in_group[root])
+                join_group_cold(root);
+        }
+
+        // Step 2: the caps. A source's slot becomes `min(real boundary, new cap)`, virtual unless the
+        // real boundary holds it, and the region its old cap was holding is released.
+        fus::align_clock_for_new_growth(mwpm);
+        for (uint32_t u : round_sources) {
+            cap_of[u] = cap_next[u];
+            cap_max = std::max(cap_max, cap_of[u]);
+            if (found_boundary_w[u] < c.w_boundary[u]) {
+                c.w_boundary[u] = found_boundary_w[u];
+                c.obs_boundary[u] = found_boundary_obs[u];
+            }
+            pm::weight_int want = std::min(c.w_boundary[u], cap_of[u]);
+            bool dummy = want < c.w_boundary[u];
+            c.bnd[u] = want;
+            c.via_dummy[u] = dummy ? 1 : 0;
+            if (fus::set_boundary_and_release(mwpm, u, want, dummy ? (pm::obs_int)0 : c.obs_boundary[u]))
+                released++;
+        }
+
+        // Step 3: cold roots re-enter as fresh regions, in ascending order as a piece's do.
+        std::sort(cold_members.begin(), cold_members.end());
+        for (uint32_t v : cold_members)
+            fus::inject_detection_event(mwpm, decoder->horizon, v);
+        cold_members.clear();
+
+        current->n_shell_sources += (uint32_t)round_sources.size();
+        round_sources.clear();
+        candidates.clear();
+        round_epoch++;
+        shell_round++;
+        return fus::run_until_settled(mwpm);
+    }
+
+    /// One more thing the barrier is waiting for.
+    void gate_add(uint32_t count) {
+        gate_pending += count;
+    }
+
+    /// `id` has finished and was something the barrier waited for.
+    void gate_arrive(uint32_t id) {
+        const Job& job = jobs[id];
+        if (gate_from == NONE || job.finish > gate_ready) {
+            gate_ready = job.finish;
+            gate_from = id;
+        }
+        if (--gate_pending == 0)
+            gate_fire();
+    }
+
+    /// Every extraction and Dijkstra in flight has finished: either a shell step is due, or the
+    /// shot is done.
+    void gate_fire() {
+        if (!round_sources.empty()) {
+            Job job;
+            job.kind = JobKind::SHELL_FUSE;
+            job.priority = UINT64_MAX;
+            job.ready = gate_ready;
+            job.ready_from = gate_from;
+            jobs.push_back(job);
+            push_ready((uint32_t)jobs.size() - 1);
+        } else {
+            Job& combine = jobs[combine_job];
+            combine.ready = gate_ready;
+            combine.ready_from = gate_from;
+            combine.pending = 0;
+            push_ready(combine_job);
+        }
+        gate_from = NONE;
+        gate_ready = 0;
+    }
+
+    /// One `DIJKSTRA` per source an `EXTRACT` added, ready when it finishes, on a fallback core.
+    void spawn_dijkstras(uint32_t id) {
+        uint32_t begin = jobs[id].spawn_begin;
+        uint32_t end = jobs[id].spawn_end;
+        uint64_t finish = jobs[id].finish;
+        gate_add(end - begin);
+        for (uint32_t at = begin; at < end; at++) {
+            Job job;
+            job.kind = JobKind::DIJKSTRA;
+            job.node = round_sources[at];
+            job.priority = 1;
+            job.charge_dispatch = false;
+            job.on_fallback = true;
+            job.ready = finish;
+            job.ready_from = id;
+            jobs.push_back(job);
+            push_ready((uint32_t)jobs.size() - 1);
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
     // §5. One shot.
     // -----------------------------------------------------------------------------------------
 
@@ -1575,6 +2152,24 @@ struct CellRunner {
         edge_obs.resize(h.edges.size());
         for (size_t e = 0; e < h.edges.size(); e++)
             edge_obs[e] = edge_obs_mask(h.edges[e].entry);
+        // The shell steps' view of the shot, with the rest of the input: which detectors are
+        // defects, and every defect's cap. Nothing here is read unless a root escalates.
+        for (uint32_t v = 0; v < n; v++) {
+            det_to_h[h.h_to_det[v]] = v;
+            cap_of[v] = cap_weight;
+        }
+        cap_max = cap_weight;
+        round_sources.clear();
+        candidates.clear();
+        round_epoch++;
+        shell_round = 0;
+        group_members.clear();
+        cold_members.clear();
+        group_result = pm::MatchingResult();
+        group_has_result = false;
+        mask_dropped = false;
+        unresolved = false;
+        current = &out;
 
         // The hardware's sort, outside every timed region (amendment 1 §1). A no-op that leaves
         // `order` the identity unless `--sort` was given.
@@ -1626,7 +2221,7 @@ struct CellRunner {
         bool escalated = false;
         uint32_t released = 0;
         cap_matched.clear();
-        for (size_t core = 0; core < k; core++) {
+        for (size_t core = 0; core < k + fallback_cores; core++) {
             core_free[core] = 0;
             core_last_job[core] = NONE;
         }
@@ -1653,7 +2248,14 @@ struct CellRunner {
             bool on_manager = job.kind == JobKind::COMBINE;
             size_t core = 0;
             if (!on_manager) {
-                if (job.core >= 0) {
+                if (job.on_fallback) {
+                    // The fallback cores sit after the solver cores and take only Dijkstras.
+                    core = k;
+                    for (size_t candidate = k + 1; candidate < k + fallback_cores; candidate++) {
+                        if (core_free[candidate] < core_free[core])
+                            core = candidate;
+                    }
+                } else if (job.core >= 0) {
                     core = (size_t)job.core;
                 } else {
                     for (size_t candidate = 1; candidate < k; candidate++) {
@@ -1676,7 +2278,9 @@ struct CellRunner {
                 job.predecessor = core_last_job[core];
                 job.determined_by = 1;
             }
-            if (manager_free + dispatch > start) {
+            // A fallback core takes nothing from the manager: its jobs are neither dispatched by it
+            // nor held behind it.
+            if (!job.on_fallback && manager_free + dispatch > start) {
                 start = manager_free + dispatch;
                 job.predecessor = manager_last_job;
                 job.determined_by = 2;
@@ -1709,15 +2313,33 @@ struct CellRunner {
                     status = fuse(h, job.node, released);
                     break;
                 case JobKind::EXTRACT:
-                    root_results.push_back(extract_node(job.node));
+                    if (max_shell_rounds == 0)
+                        root_result_of[job.node] = extract_node(job.node);
+                    else if (job.node == GROUP_NODE)
+                        check_and_extract_group(job);
+                    else
+                        check_and_extract_root(job.node, job);
+                    break;
+                case JobKind::DIJKSTRA:
+                    shell_dijkstra(job.node);
+                    break;
+                case JobKind::PREDICT:
+                    predict_sources(job);
+                    break;
+                case JobKind::SHELL_FUSE:
+                    status = shell_fuse(released);
                     break;
                 case JobKind::COMBINE: {
                     pm::obs_int mask = 0;
                     pm::total_weight_int weight = 0;
-                    for (const pm::MatchingResult& part : root_results) {
-                        mask ^= part.obs_mask;
-                        weight += part.weight;
+                    for (uint32_t root : c.tree_roots) {
+                        if (root_in_group[root])
+                            continue;
+                        mask ^= root_result_of[root].obs_mask;
+                        weight += root_result_of[root].weight;
                     }
+                    mask ^= group_result.obs_mask;
+                    weight += group_result.weight;
                     out.obs_mask = mask;
                     out.weight = weight;
                     break;
@@ -1758,6 +2380,13 @@ struct CellRunner {
                 case JobKind::COMBINE:
                     out.ticks_combine = job.ticks;
                     break;
+                case JobKind::DIJKSTRA:
+                    out.ticks_dijkstra_sum += job.ticks;
+                    out.ticks_dijkstra_max = std::max(out.ticks_dijkstra_max, job.ticks);
+                    break;
+                case JobKind::SHELL_FUSE:
+                    out.ticks_shell_fuse_sum += job.ticks;
+                    break;
                 default:
                     break;
             }
@@ -1777,26 +2406,37 @@ struct CellRunner {
         }
 
         out.n_released = released;
-        // The certificate: a root whose region is matched through a virtual slot is not optimal on
-        // `G`. Every job has run, so the schedule below is complete and `sparse_k` is when this is
-        // known.
-        out.n_cap_matched = (uint32_t)cap_matched.size();
-        if (!escalated && !cap_matched.empty()) {
+        // The certificate at `T`: a root whose region is matched through a virtual slot is not
+        // optimal on `G`. With shells off every job has run and `sparse_k` is when this is known;
+        // with shells on, the shell steps have run too and `sparse_k` is the exact answer's.
+        if (max_shell_rounds == 0)
+            out.n_cap_matched = (uint32_t)cap_matched.size();
+        if (!escalated && out.n_cap_matched != 0) {
             escalated = true;
             out.escalation_site = 3;
         }
         out.escalated = escalated ? 1 : 0;
+        out.shell_rounds = (uint8_t)std::min<uint32_t>(shell_round, 255);
+        out.unresolved = unresolved ? 1 : 0;
+        for (uint32_t v = 0; v < n; v++)
+            det_to_h[h.h_to_det[v]] = NONE;
+        current = nullptr;
 
-        if (escalated && out.escalation_site != 3) {
+        if (unresolved) {
+            // A cap match is still standing in the group; its regions were never extracted.
+            abandon_shot(shared->mwpm);
+            uint32_t combine = combine_job;
+            out.sparse_k = jobs[combine].finish;
+        } else if (escalated && out.escalation_site != 3) {
             // A truncated job (site 1/2) left standing trees; `abandon_shot` is `Mwpm::reset`, which
             // sweeps `H`'s node vector, and is outside every region.
             abandon_shot(shared->mwpm);
             out.sparse_k = 0;
         } else {
-            uint32_t combine_job = (uint32_t)jobs.size() - 1;
             out.sparse_k = jobs[combine_job].finish;
             out.cp_len = walk_critical_path(combine_job, out);
-            uint64_t accounted = out.cp_manager + out.cp_build + out.cp_leaf + out.cp_fuse + out.cp_extract;
+            uint64_t accounted = out.cp_manager + out.cp_build + out.cp_leaf + out.cp_fuse + out.cp_extract +
+                                 out.cp_dijkstra + out.cp_shell;
             out.cp_idle = out.sparse_k > accounted ? out.sparse_k - accounted : 0;
             // Every region was handed back by the extractions, so the cheap reset is the right one.
             reset_for_next_shot(shared->mwpm);
@@ -1898,7 +2538,6 @@ struct CellRunner {
         Cut& c = *cut;
         jobs.clear();
         ready_heap.clear();
-        root_results.clear();
 
         Job pre;
         pre.kind = JobKind::PRE;
@@ -1930,9 +2569,12 @@ struct CellRunner {
             job_of_node[node] = (uint32_t)jobs.size();
             jobs.push_back(job);
         }
-        // One extraction per root, and the combine that waits on all of them.
+        // One extraction per root, and the combine that waits on all of them — through the barrier,
+        // which a shell step can hold.
         uint32_t n_roots = 0;
         for (uint32_t node : c.tree_roots) {
+            root_in_group[node] = 0;
+            root_result_of[node] = pm::MatchingResult();
             Job job;
             job.kind = JobKind::EXTRACT;
             job.node = node;
@@ -1949,15 +2591,35 @@ struct CellRunner {
         combine.kind = JobKind::COMBINE;
         combine.priority = UINT64_MAX;
         combine.charge_dispatch = false;
-        combine.pending = n_roots;
+        combine.pending = 1;
         combine.core = 0;
+        combine_job = (uint32_t)jobs.size();
         jobs.push_back(combine);
+        gate_pending = n_roots;
+        gate_ready = 0;
+        gate_from = NONE;
+
+        // With shells on, the fallback core looks for defects that must escalate as soon as the edge
+        // list exists; the barrier waits for it like any extraction.
+        if (max_shell_rounds != 0 && n_roots != 0) {
+            Job predict;
+            predict.kind = JobKind::PREDICT;
+            predict.priority = UINT64_MAX;
+            predict.charge_dispatch = false;
+            predict.on_fallback = true;
+            // Ready at time zero: it reads the edge list, not anything `PRE` produced.
+            predict.ready = 0;
+            predict.ready_from = NONE;
+            jobs.push_back(predict);
+            gate_pending++;
+            push_ready((uint32_t)jobs.size() - 1);
+        }
 
         // A shot with no defects has no leaves and no roots: the combine is ready at once.
         if (n_roots == 0) {
-            jobs.back().ready = pre_ticks;
-            jobs.back().ready_from = 0;
-            push_ready((uint32_t)jobs.size() - 1);
+            gate_ready = pre_ticks;
+            gate_from = 0;
+            gate_fire();
         }
         for (uint32_t piece = 0; piece < c.n_pieces; piece++)
             push_ready(job_of_node[piece]);
@@ -1978,7 +2640,6 @@ struct CellRunner {
     void release_dependents(uint32_t id, size_t core) {
         Cut& c = *cut;
         const Job& job = jobs[id];
-        uint32_t combine_job = (uint32_t)jobs.size() - 1;
 
         auto arrive = [&](uint32_t target, int32_t bound_core) {
             Job& next = jobs[target];
@@ -2007,8 +2668,35 @@ struct CellRunner {
                 break;
             }
             case JobKind::EXTRACT:
-                arrive(combine_job, -1);
+                // A certificate that found cap matches spawns one Dijkstra per new source; the
+                // barrier waits for them as well as for every extraction.
+                if (job.spawn_end > job.spawn_begin)
+                    spawn_dijkstras(id);
+                gate_arrive(id);
                 break;
+            case JobKind::PREDICT:
+                if (job.spawn_end > job.spawn_begin)
+                    spawn_dijkstras(id);
+                gate_arrive(id);
+                break;
+            case JobKind::DIJKSTRA:
+                gate_arrive(id);
+                break;
+            case JobKind::SHELL_FUSE: {
+                // The group's certificate runs on the same core the instant the step settles.
+                Job check;
+                check.kind = JobKind::EXTRACT;
+                check.node = GROUP_NODE;
+                check.priority = UINT64_MAX;
+                check.charge_dispatch = false;
+                check.core = (int32_t)core;
+                check.ready = job.finish;
+                check.ready_from = id;
+                gate_add(1);
+                jobs.push_back(check);
+                push_ready((uint32_t)jobs.size() - 1);
+                break;
+            }
             default:
                 break;
         }
@@ -2045,6 +2733,13 @@ struct CellRunner {
                     break;
                 case JobKind::EXTRACT:
                     out.cp_extract += job.ticks;
+                    break;
+                case JobKind::DIJKSTRA:
+                case JobKind::PREDICT:
+                    out.cp_dijkstra += job.ticks;
+                    break;
+                case JobKind::SHELL_FUSE:
+                    out.cp_shell += job.ticks;
                     break;
             }
             if (job.determined_by == 2) {
@@ -2113,6 +2808,27 @@ struct CellRunner {
 #else
         if (status != TimelineStatus::COMPLETE)
             return;
+        if (job.kind == JobKind::SHELL_FUSE) {
+            // After a shell step the mask is gone and caps differ per defect; the caps live in the
+            // boundary slots, so slack on every edge and slot is the whole invariant.
+            const char* why = nullptr;
+            if (!fus::shell_feasibility_holds(shared->mwpm, group_members.data(), group_members.size(), &why)) {
+                feasibility_failures++;
+                if (!first_failure.seen) {
+                    first_failure.seen = true;
+                    first_failure.shot = shot_ordinal;
+                    first_failure.warmup = shot_is_warmup;
+                    first_failure.why = why;
+                    first_failure.node = NONE;
+                    first_failure.n_pieces = cut->n_pieces;
+                    first_failure.defects = group_members;
+                    if (current_syndrome != nullptr)
+                        first_failure.syndrome = *current_syndrome;
+                    first_failure.detail = "\n  (after SHELL_FUSE round " + std::to_string(shell_round) + ")";
+                }
+            }
+            return;
+        }
         if (job.kind != JobKind::LEAF && job.kind != JobKind::FUSE)
             return;
         Cut& c = *cut;
@@ -2416,9 +3132,11 @@ struct CellRunner {
             abandon_shot(mono);
         }
 
-        // Identity 1. A fused shot that truncated (site 1/2, impossible here) has no weight to
-        // compare, and neither has a reference that did.
-        bool fused_has_weight = !m.escalated || m.escalation_site == 3;
+        // Identity 1, on `H` plus the cap. A fused shot that truncated (site 1/2, impossible here) has
+        // no weight to compare, and neither has a reference that did. With shells on, an escalated
+        // shot's weight is the shell-resolved one, which identity 2 checks instead.
+        bool shells = max_shell_rounds != 0;
+        bool fused_has_weight = !m.escalated || (m.escalation_site == 3 && !shells);
         if (fused_has_weight && status != TimelineStatus::TRUNCATED && reference_weight != m.weight) {
             throw std::runtime_error(
                 "verify: fused weight on H + cap " + std::to_string((long long)m.weight) +
@@ -2432,25 +3150,30 @@ struct CellRunner {
                 aggregate.escalation_divergence_fused_only_in_leaf++;
             else if (m.escalation_site == 2)
                 aggregate.escalation_divergence_fused_only_in_fusion++;
-            return;
         }
-        if (!m.escalated && reference_escalated) {
+        if (!m.escalated && reference_escalated)
             aggregate.escalation_divergence_monolithic_only++;
+        bool shell_resolved = m.escalated && m.escalation_site == 3 && shells && !m.unresolved;
+        if (m.escalated && !shell_resolved)
             return;
-        }
-        if (m.escalated)
+        if (!m.escalated && reference_escalated)
             return;
-        // Identity 2, the exactness claim itself: a certified shot's weight is stock PyMatching's on `G`.
+        // Identity 2, the exactness claim itself: a certified shot's weight — at `T`, or after its
+        // shell steps — is stock PyMatching's on `G`.
         std::fill(obs_bytes.begin(), obs_bytes.end(), (uint8_t)0);
         pm::total_weight_int stock_weight = 0;
         pm::decode_detection_events(*stock_instance, shot, obs_bytes.data(), stock_weight, false);
         if (stock_weight != m.weight) {
             throw std::runtime_error(
-                "verify: certified matching weight " + std::to_string((long long)m.weight) +
-                " != stock PyMatching on G " + std::to_string((long long)stock_weight) + " at shot " +
-                std::to_string(shot_index));
+                std::string("verify: ") + (shell_resolved ? "shell-resolved" : "certified") + " matching weight " +
+                std::to_string((long long)m.weight) + " != stock PyMatching on G " +
+                std::to_string((long long)stock_weight) + " at shot " + std::to_string(shot_index) + " (" +
+                std::to_string((int)m.shell_rounds) + " shell steps)");
         }
-        aggregate.verify_stock_shots++;
+        if (shell_resolved)
+            aggregate.verify_shell_shots++;
+        else
+            aggregate.verify_stock_shots++;
     }
 };
 
@@ -2494,6 +3217,8 @@ void write_aggregate(std::ofstream& out, const Options& options, const std::vect
     out << "  \"module_means_over\": \"non-escalating shots only (deviation 5)\",\n";
     out << "  \"dual_cutoff\": \"boundary_edge\",\n";
     out << "  \"stock_fallback\": false,\n";
+    out << "  \"shell_step\": " << fmt_g(options.shell_step) << ", \"max_shell_rounds\": " << options.max_shell_rounds
+        << ", \"fallback_cores\": " << options.fallback_cores << ",\n";
     out << "  \"cells\": [\n";
     for (size_t i = 0; i < cells.size(); i++) {
         const CellAggregate& cell = cells[i];
@@ -2509,7 +3234,22 @@ void write_aggregate(std::ofstream& out, const Options& options, const std::vect
             << ", \"escalations_in_leaf\": " << cell.escalations_in_leaf
             << ", \"escalations_in_fusion\": " << cell.escalations_in_fusion
             << ", \"escalations_cap\": " << cell.escalations_cap
-            << ", \"cap_matched_defects\": " << cell.cap_matched_defects << ",\n";
+            << ", \"cap_matched_defects\": " << cell.cap_matched_defects << ", \"unresolved\": " << cell.unresolved
+            << ",\n";
+        write_histogram(out, "shell_rounds_hist", cell.shell_rounds_hist, ",");
+        uint64_t ss = cell.shell_shots;
+        out << "      \"shell_means\": {\"shots\": " << ss
+            << ", \"sources\": " << fmt_g(mean_of(cell.shell_sources_sum, ss))
+            << ", \"predicted\": " << fmt_g(mean_of(cell.predicted_sum, ss))
+            << ", \"edges\": " << fmt_g(mean_of(cell.shell_edges_sum, ss))
+            << ", \"cold_roots\": " << fmt_g(mean_of(cell.cold_roots_sum, ss))
+            << ", \"cold_defects\": " << fmt_g(mean_of(cell.cold_defects_sum, ss))
+            << ", \"settled_dijkstra\": " << fmt_g(mean_of(cell.settled_sum, ss))
+            << ", \"ticks_dijkstra_sum\": " << fmt_g(mean_of(cell.dijkstra_ticks_sum, ss))
+            << ", \"ticks_shell_fuse_sum\": " << fmt_g(mean_of(cell.shell_fuse_ticks_sum, ss))
+            << ", \"cp_dijkstra\": " << fmt_g(mean_of(cell.shell_cp_dijkstra_sum, ss))
+            << ", \"cp_shell\": " << fmt_g(mean_of(cell.shell_cp_shell_sum, ss))
+            << ", \"cp_extract\": " << fmt_g(mean_of(cell.shell_cp_extract_sum, ss)) << "},\n";
         write_series(out, "sparse_k", cell.sparse_k, ",");
         write_series(out, "sparse_k_escalated", cell.sparse_k_escalated, ",");
         uint64_t module_shots = cell.module_shots;
@@ -2542,6 +3282,7 @@ void write_aggregate(std::ofstream& out, const Options& options, const std::vect
         out << "      \"determinism_check\": " << cell.determinism_check << ",\n";
         out << "      \"verify_shots\": " << cell.verify_shots
             << ", \"verify_stock_shots\": " << cell.verify_stock_shots
+            << ", \"verify_shell_shots\": " << cell.verify_shell_shots
             << ", \"escalation_divergence_fused_only\": " << cell.escalation_divergence_fused_only
             << ", \"escalation_divergence_fused_only_in_leaf\": " << cell.escalation_divergence_fused_only_in_leaf
             << ", \"escalation_divergence_fused_only_in_fusion\": " << cell.escalation_divergence_fused_only_in_fusion
@@ -2642,8 +3383,28 @@ Digest run_cell(
             else if (measurement.escalation_site == 3)
                 aggregate.escalations_cap++;
             aggregate.cap_matched_defects += measurement.n_cap_matched;
-            if (measurement.escalated && measurement.escalation_site == 3)
+            aggregate.unresolved += measurement.unresolved;
+            if (measurement.escalated) {
+                size_t rounds = std::min<size_t>(measurement.shell_rounds, aggregate.shell_rounds_hist.size() - 1);
+                aggregate.shell_rounds_hist[rounds]++;
+            }
+            if (measurement.escalated && measurement.escalation_site == 3 && !measurement.unresolved) {
                 aggregate.sparse_k_escalated.add(measurement.sparse_k);
+                if (measurement.shell_rounds != 0) {
+                    aggregate.shell_shots++;
+                    aggregate.shell_sources_sum += measurement.n_shell_sources;
+                    aggregate.predicted_sum += measurement.n_predicted;
+                    aggregate.shell_edges_sum += measurement.n_shell_edges;
+                    aggregate.cold_roots_sum += measurement.n_cold_roots;
+                    aggregate.cold_defects_sum += measurement.n_cold_defects;
+                    aggregate.settled_sum += (__int128)measurement.settled_dijkstra;
+                    aggregate.dijkstra_ticks_sum += (__int128)measurement.ticks_dijkstra_sum;
+                    aggregate.shell_fuse_ticks_sum += (__int128)measurement.ticks_shell_fuse_sum;
+                    aggregate.shell_cp_dijkstra_sum += (__int128)measurement.cp_dijkstra;
+                    aggregate.shell_cp_shell_sum += (__int128)measurement.cp_shell;
+                    aggregate.shell_cp_extract_sum += (__int128)measurement.cp_extract;
+                }
+            }
             if (!measurement.escalated) {
                 aggregate.sparse_k.add(measurement.sparse_k);
                 aggregate.module_shots++;
@@ -2787,7 +3548,21 @@ void run_dp_cell(
     runner.fusion = &fusion;
     runner.reference = &reference;
     runner.sort_by_weight = options.sort_edges;
+    runner.fallback_cores = options.fallback_cores;
+    runner.max_shell_rounds = (uint32_t)options.max_shell_rounds;
+    GraphCsr g_csr;
+    g_csr.build(g_graph);
+    runner.g_csr = &g_csr;
+    log << "  g_nodes=" << g_csr.bnd_w.size() << " g_directed_edges=" << g_csr.nbr.size() << " g_mean_degree="
+        << (double)g_csr.nbr.size() / (double)std::max<size_t>(1, g_csr.bnd_w.size()) << " g_w_min=" << g_csr.w_min
+        << " (bucket width)\n";
+    // The step is on the same even lattice as `T` and every edge weight (`to_time_units`), so every
+    // cap stays even and so does every released dual.
+    runner.shell_step = (pm::weight_int)std::max<horizon_int>(
+        2, to_time_units(options.shell_step * unit, g_graph.normalising_constant));
     runner.configure(n_max, num_observables, k_max);
+    log << "  shell_step=" << options.shell_step << " shell_step_int=" << (int64_t)runner.shell_step
+        << " max_shell_rounds=" << options.max_shell_rounds << " fallback_cores=" << options.fallback_cores << "\n";
     runner.refused_slot.reserve(INITIAL_EDGE_CAPACITY);
     runner.feasibility_scratch.reserve(n_max);
 
@@ -2834,7 +3609,11 @@ void run_dp_cell(
                          "ticks_build_max,ticks_build_sum,ticks_solve_max,ticks_solve_sum,"
                          "ticks_fuse_max,ticks_fuse_sum,ticks_extract_max,ticks_combine,"
                          "cp_manager,cp_build,cp_leaf,cp_fuse,cp_extract,cp_idle,cp_len,"
-                         "ticks_sparse_k,n_cap_matched\n";
+                         "ticks_sparse_k,n_cap_matched,"
+                         "shell_rounds,unresolved,n_shell_sources,n_predicted,n_shell_edges,"
+                         "n_cold_roots,n_cold_defects,"
+                         "settled_dijkstra,ticks_dijkstra_sum,ticks_dijkstra_max,ticks_shell_fuse_sum,"
+                         "cp_dijkstra,cp_shell\n";
             arena.out = &shots_csv;
             arena.labels = CellLabels{distance, noise, horizon, k, options.alpha};
             arena.rows_this_cell = 0;
@@ -2869,7 +3648,7 @@ void run_dp_cell(
             }
 
             log << "  cell T=" << horizon << " k=" << k << " finished=" << stamp() << " rows=" << arena.rows_this_cell
-                << " escalations=" << aggregate.escalations
+                << " escalations=" << aggregate.escalations << " unresolved=" << aggregate.unresolved
                 << " no_growth_after_warmup=" << (capacity_at_end == capacity_at_warmup_end ? 1 : 0)
                 << " (grown: input=" << (capacity_at_end.input - capacity_at_warmup_end.input)
                 << " solver=" << (capacity_at_end.solver - capacity_at_warmup_end.solver)
@@ -2882,6 +3661,8 @@ void run_dp_cell(
                 << " built_before_fused_violations=" << aggregate.built_before_fused_violations;
             if (options.verify) {
                 log << " verify_shots=" << aggregate.verify_shots
+                    << " verify_stock_shots=" << aggregate.verify_stock_shots
+                    << " verify_shell_shots=" << aggregate.verify_shell_shots
                     << " escalation_divergence_fused_only=" << aggregate.escalation_divergence_fused_only
                     << " (leaf=" << aggregate.escalation_divergence_fused_only_in_leaf
                     << ",fusion=" << aggregate.escalation_divergence_fused_only_in_fusion << ")"

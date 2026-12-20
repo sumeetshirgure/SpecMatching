@@ -370,6 +370,41 @@ pm::MatchingResult extract_root(
     const uint8_t* boundary_is_virtual,
     std::vector<uint32_t>& cap_matched);
 
+/// The certificate, read **without** destroying the state: appends to `members_out` every defect of
+/// `defects` whose top region is matched to the boundary through a virtual slot (see "The dual
+/// cutoff as a boundary edge"), and returns how many such regions there are.
+///
+/// `extract_root`'s own report cannot be used to decide whether to run a shell step, because by the
+/// time it has seen a cap match it has already shattered the regions before it, and a shell step
+/// has to resume from the root's primal-dual state. This is the same test made one pass earlier,
+/// with no shatter: each defect looks at its top region's match, so every member of a cap-matched
+/// region is reported (a blossom's members all need the larger cap, or the blossom is held again
+/// by the next member's slot as soon as it grows) and the holder itself is counted once.
+size_t find_cap_matches(
+    const pm::Mwpm& mwpm,
+    const uint32_t* defects,
+    size_t count,
+    const uint8_t* boundary_is_virtual,
+    std::vector<uint32_t>& members_out);
+
+/// Inserts the edge `u -- v` of weight `weight` into both adjacency lists of the shared instance, at
+/// the position that keeps each list in ascending neighbour order (the boundary half-edge stays at
+/// index 0). A shell step's edge insertion.
+///
+/// **Only legal while the flooder runs without an edge mask** (`edge_mask == nullptr`): the mask's
+/// per-node slices are sized per shot and an insertion would shift them. A shell step runs after
+/// every root of the shot has finished, when every crossing edge has been unmasked and the mask is
+/// all zeros, so the caller drops it for the rest of the shot. Nothing else in the solver holds an
+/// adjacency *index* across a solve — matches and tree edges name their endpoints by pointer — so
+/// shifting the entries is safe between solves. Does not reschedule; the caller does that once per
+/// node after all of a step's insertions.
+void insert_edge(pm::Mwpm& mwpm, uint32_t u, uint32_t v, pm::weight_int weight, pm::obs_int obs_mask);
+
+/// `feasibility_holds` for a state with no edge mask and per-defect caps: every dual is
+/// non-negative and every edge — boundary slots included, which is where each defect's cap lives —
+/// has non-negative slack. Debug builds use it after every shell step.
+bool shell_feasibility_holds(const pm::Mwpm& mwpm, const uint32_t* defects, size_t count, const char** failure_out);
+
 /// §11 test 1, debug builds only: every unmasked edge of the instance has non-negative slack, and
 /// every defect of `defects` has a dual of at most `T`.
 ///
