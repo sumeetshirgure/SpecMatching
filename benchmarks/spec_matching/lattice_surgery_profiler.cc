@@ -37,10 +37,29 @@
 /// scheduler's own dispatch work (the ready-heap pop and the core pick) is timed *as it runs*, and
 /// charged to the dispatching manager's core, as in `fusion_lb_profiler`.
 ///
-/// The caveats of `fusion_lb_profiler` all travel with these numbers: transfer cost is zero unless
-/// `--link-ns` is set; the warm-cache effect of running jobs back to back is not modelled; nothing
-/// outside a timed region is on the critical path (the accelerator stand-in, the instance resets,
-/// the baselines' own bookkeeping and output writing).
+/// The caveats of `fusion_lb_profiler` all travel with these numbers: the warm-cache effect of
+/// running jobs back to back is not modelled; nothing outside a timed region is on the critical path
+/// (the accelerator stand-in, the instance resets, the baselines' own bookkeeping and output
+/// writing).
+///
+/// ## The link model
+///
+/// A job that reads state from another cube starts `--link-fixed-ns × messages + --link-ns × items`
+/// after it could otherwise start. The defaults, 200 ns per message and 2 ns per item, stand for
+/// separate chips joined by a few serial lanes (an item is a defect or node record of 16-32 bytes).
+/// Messages from several cubes arrive over parallel links, so a job pays the fixed term once per
+/// message it waits on in sequence, not once per sender; items share the receiver's link. Charged:
+///
+/// - a seam fusion: one message, the defects of the side that does not host it;
+/// - a phase-2 job (`--fallback local`): one message, the defects or `G` nodes it moves;
+/// - a `DIJKSTRA` started by a job on another cube: one message, one item (the source);
+/// - a `DIJKSTRA` that leaves `P_c`: two more messages (the frontier out, the edges back), and the
+///   nodes settled outside;
+/// - a `SHELL_FUSE`: one message, the group defects on other cubes (once each) and the shell edges
+///   found by sweeps on other cubes.
+///
+/// The global manager's dispatches carry no link charge, as before. `n_link_msgs` counts the
+/// messages charged in a shot. `--link-ns 0 --link-fixed-ns 0` is the paper's free-transfer model.
 ///
 /// ## Where this implementation departs from the design, and why
 ///
@@ -115,8 +134,8 @@
 ///   `c'(u) + max c + step`, that emits every defect pair now inside the raised caps and the real
 ///   boundary if it is within `c'(u)`. No ball table is read: the fallback core sits on separate
 ///   hardware and holds only `G`. A sweep that settles nodes outside its cube's preloaded region
-///   `P_c` is counted (`n_shell_handoffs`, `shell_handoff_nodes`) and charged `--link-ns` per node,
-///   standing for the frontier handed to the neighbouring fallback core.
+///   `P_c` is counted (`n_shell_handoffs`, `shell_handoff_nodes`) and charged as a round trip to
+///   the neighbouring fallback core (see "The link model").
 /// - **`PREDICT`** runs from time zero on every cube's fallback core: a defect with no `H` edge
 ///   (cross-seam ones included) and no real boundary will escalate, so its sweep starts early.
 /// - **`SHELL_FUSE`**, behind a barrier on every sweep and every certificate, on one solver core of
@@ -125,7 +144,8 @@
 ///   reaches, raise the caps, release the cap matches and resume blossom. A group `EXTRACT` on the
 ///   same core re-reads the certificate; the round repeats until it holds, or
 ///   `--max-shell-rounds` is hit (`unresolved`, timed as B1). Group defects living on other cubes
-///   are charged `--link-ns` once each, on the first step.
+///   are moved to the host once each, on the first step, and shell edges found on other cubes are
+///   sent to it every step (see "The link model").
 ///
 /// In the shot rows, a "truncated" cube or component is one with a cap-matched region at the first
 /// certificate (`trunc_where` = `cap`). The critical path puts `PREDICT` and `DIJKSTRA` in `cp_fb`
@@ -136,7 +156,7 @@
 ///   lattice_surgery_profiler --N 2,4,8 --k 4,7 --d 17,25 --p 1e-3 --T 2 --shots S
 ///                            [--W 2] [--orientation long,short] [--seam-gap 0|1] [--merge-init on|off]
 ///                            [--warmup 1000] [--seed SEED] [--preload-width W'] [--accel-ns 0]
-///                            [--link-ns 0] [--sort] [--verify] [--check-determinism]
+///                            [--link-ns 2] [--link-fixed-ns 200] [--sort] [--verify] [--check-determinism]
 ///                            [--jobs-log all|sample|none] [--allow-nonconvex]
 ///                            [--convexity-sources 512] [--fallback shell|local] [--shell-step 1]
 ///                            [--max-shell-rounds 16] [--out DIR]
@@ -214,7 +234,9 @@ struct Options {
     /// In lattice edge weights; negative means the design's default, `max(2W, W + 2T)`, per cell.
     double preload_width = -1;
     double accel_ns = 0;
-    double link_ns = 0;
+    /// The link model (see the header): per item and per message, in ns. Separate chips by default.
+    double link_ns = 2;
+    double link_fixed_ns = 200;
     bool sort_edges = false;
     bool verify = false;
     bool check_determinism = false;
@@ -289,6 +311,8 @@ Options parse_options(int argc, char** argv) {
             options.accel_ns = std::stod(next());
         } else if (flag == "--link-ns") {
             options.link_ns = std::stod(next());
+        } else if (flag == "--link-fixed-ns") {
+            options.link_fixed_ns = std::stod(next());
         } else if (flag == "--sort") {
             options.sort_edges = true;
         } else if (flag == "--verify") {
@@ -355,8 +379,8 @@ Options parse_options(int argc, char** argv) {
             throw std::invalid_argument("--k values must be positive");
     if (options.seam_gap > 1)
         throw std::invalid_argument("--seam-gap must be 0 or 1");
-    if (options.accel_ns < 0 || options.link_ns < 0)
-        throw std::invalid_argument("--accel-ns and --link-ns must be non-negative");
+    if (options.accel_ns < 0 || options.link_ns < 0 || options.link_fixed_ns < 0)
+        throw std::invalid_argument("--accel-ns, --link-ns and --link-fixed-ns must be non-negative");
     return options;
 }
 
@@ -1176,8 +1200,12 @@ struct Job {
     uint32_t moved_begin{0};
     uint32_t moved_end{0};
     uint32_t moved_total{0};
-    /// For phase 2: items transferred between cores, charged `--link-ns` each.
+    /// Items transferred between cubes, charged `--link-ns` each, in `link_msgs` messages
+    /// (0 means one, when there are items).
     uint64_t link_items{0};
+    uint32_t link_msgs{0};
+    /// For a `DIJKSTRA`: the job that found its source; a message when it ran on another cube.
+    uint32_t notify_from{NONE};
     uint64_t measured{0};
     uint64_t priority{0};
     uint32_t n_items{0};
@@ -1192,6 +1220,8 @@ struct Job {
     uint64_t start{0};
     uint64_t end{0};
     uint64_t delay{0};
+    /// Messages charged by the link model.
+    uint32_t msgs_charged{0};
     int32_t core{-1};
     uint32_t pred{NONE};
     uint8_t determined{BY_NOTHING};
@@ -1264,6 +1294,7 @@ struct ShotRow {
     uint64_t settled_dijkstra{0};
     uint32_t n_shell_handoffs{0};
     uint64_t shell_handoff_nodes{0};
+    uint32_t n_link_msgs{0};
 };
 
 const char* trunc_where_name(uint8_t w) {
@@ -1426,6 +1457,7 @@ struct ShotRunner {
     bool sort_by_weight{false};
     double accel_ns{0};
     double link_ns{0};
+    double link_fixed_ns{0};
 
     inline uint64_t tick() const {
         return profile ? hires_now_ns() : 0;
@@ -3548,6 +3580,7 @@ struct ShotRunner {
             }
             if (job.kind == Kind::SEAM_FUSE)
                 row.n_moved_defects += job.moved_defects;
+            row.n_link_msgs += job.msgs_charged;
         }
         row.t_p2_ns = p2_start == UINT64_MAX ? 0 : p2_end - p2_start;
         bool truncated = row.n_cubes_truncated > 0 || !groups.empty();
@@ -3709,11 +3742,13 @@ struct ShotRunner {
             jobs[j].measured = t1 - t0;
             jobs[j].n_items = 1;
             jobs[j].comp = -1;
+            jobs[j].notify_from = dep;
             if (outside) {
                 // The sweep left `P_c`: its frontier is handed to the neighbouring fallback core,
-                // which holds that part of `G`. The work is in `measured` already; the hand-off is
-                // charged as a transfer of the nodes settled outside.
+                // which holds that part of `G`, and the edges come back. The work is in `measured`
+                // already; the hand-off is charged as a round trip carrying the nodes settled outside.
                 jobs[j].link_items = outside;
+                jobs[j].link_msgs = 2;
                 row.n_shell_handoffs++;
                 row.shell_handoff_nodes += outside;
             }
@@ -3872,6 +3907,10 @@ struct ShotRunner {
                 break;
             }
             uint32_t host = cube_of_h[round_sources[0]];
+            // Every edge a sweep on another cube found is sent to the host.
+            uint64_t sent_edges = 0;
+            for (const ShellCandidate& e : candidates)
+                sent_edges += cube_of_h[e.u] != host ? 1 : 0;
             uint64_t t0 = tick();
             shell_fuse();
             uint64_t t1 = tick();
@@ -3889,7 +3928,7 @@ struct ShotRunner {
                     moved++;
                 }
             }
-            jobs[j].link_items = moved;
+            jobs[j].link_items = moved + sent_edges;
             row.n_moved_defects += (uint32_t)moved;
 
             uint64_t c0 = tick();
@@ -4142,7 +4181,9 @@ struct ShotRunner {
                 }
             }
             Job& j3 = jobs[id];
-            uint64_t delay = 0;
+            // The link model (see the header): `link_fixed_ns` per message, `link_ns` per item.
+            uint64_t items = 0;
+            uint32_t msgs = 0;
             if (j3.kind == Kind::SEAM_FUSE) {
                 uint32_t host_cube = (uint32_t)((size_t)core / (k + 3));
                 uint32_t in_host = 0;
@@ -4150,10 +4191,18 @@ struct ShotRunner {
                     if (moved_pool[at].first == host_cube)
                         in_host = moved_pool[at].second;
                 j3.moved_defects = j3.moved_total - in_host;
-                delay = (uint64_t)std::llround(link_ns * (double)j3.moved_defects);
+                items = j3.moved_defects;
+                msgs = items ? 1 : 0;
             } else if (j3.link_items) {
-                delay = (uint64_t)std::llround(link_ns * (double)j3.link_items);
+                items = j3.link_items;
+                msgs = j3.link_msgs ? j3.link_msgs : 1;
             }
+            if (j3.notify_from != NONE && (size_t)jobs[j3.notify_from].core / (k + 3) != (size_t)core / (k + 3)) {
+                items++;
+                msgs++;
+            }
+            j3.msgs_charged = msgs;
+            uint64_t delay = (uint64_t)std::llround(link_fixed_ns * (double)msgs + link_ns * (double)items);
             j3.delay = delay;
             j3.core = (int32_t)core;
             // A seam fusion belongs to whichever side hosts it; the `seam` column keeps the seam.
@@ -4297,7 +4346,7 @@ void write_shot_header(std::ofstream& out) {
            "t_fb_max_ns,t_p2_ns,t_sys_ns,t_strip_pm_ns,t_global_escalate_ns,t_cube_pm_max_ns,cp_accel,cp_mgr,"
            "cp_leaf,cp_fuse,cp_seam,cp_extract,cp_gm,cp_fb,cp_p2,cp_link,cp_idle,weight,ref_weight,obs_xor,"
            "ref_obs,n_cap_matched,shell_rounds,unresolved,n_shell_sources,n_predicted,n_shell_edges,n_cold_comps,"
-           "settled_dijkstra,n_shell_handoffs,shell_handoff_nodes\n";
+           "settled_dijkstra,n_shell_handoffs,shell_handoff_nodes,n_link_msgs\n";
 }
 
 void write_shot_row(std::ofstream& out, const ShotRow& r) {
@@ -4316,7 +4365,7 @@ void write_shot_row(std::ofstream& out, const ShotRow& r) {
         << r.ref_weight << ',' << r.obs_xor << ',' << r.ref_obs << ',' << r.n_cap_matched << ',' << r.shell_rounds
         << ',' << (int)r.unresolved << ',' << r.n_shell_sources << ',' << r.n_predicted << ',' << r.n_shell_edges
         << ',' << r.n_cold_comps << ',' << r.settled_dijkstra << ',' << r.n_shell_handoffs << ','
-        << r.shell_handoff_nodes << '\n';
+        << r.shell_handoff_nodes << ',' << r.n_link_msgs << '\n';
 }
 
 void write_jobs(std::ofstream& out, const ShotRunner& runner, uint64_t shot) {
@@ -4421,6 +4470,7 @@ void write_aggregate(std::ofstream& out, const Options& options, const std::vect
     out << "  \"merge_init\": " << (options.merge_init ? "true" : "false") << ",\n";
     out << "  \"accel_ns\": " << fmt_g(options.accel_ns) << ",\n";
     out << "  \"link_ns\": " << fmt_g(options.link_ns) << ",\n";
+    out << "  \"link_fixed_ns\": " << fmt_g(options.link_fixed_ns) << ",\n";
     out << "  \"sort_edges\": " << (options.sort_edges ? "true" : "false") << ",\n";
     out << "  \"verify\": " << (options.verify ? "true" : "false") << ",\n";
     out << "  \"fallback\": \"" << (options.shell ? "shell" : "local") << "\",\n";
@@ -4761,6 +4811,7 @@ void run_all(const Options& options, std::ofstream& log, bool interactive) {
                                 runner.sort_by_weight = options.sort_edges;
                                 runner.accel_ns = options.accel_ns;
                                 runner.link_ns = options.link_ns;
+                                runner.link_fixed_ns = options.link_fixed_ns;
                                 runner.shell = options.shell;
                                 runner.cap_weight = (pm::weight_int)T_int;
                                 // On the same even lattice as `T` and every edge weight.
@@ -4983,8 +5034,11 @@ int main(int argc, char** argv) {
            " charged to the dispatching manager.\n";
     log << "modelled_cores=N*(k+2)+1 (accelerators are a constant --accel-ns, on a per-cube pseudo-core)\n";
     log << "accel_ns=" << options.accel_ns << " link_ns=" << options.link_ns
-        << " (link charged per transferred defect on seam fusions and phase-2 claims, per node on hand-offs)\n";
-    log << "transfer_cost_modelled=" << (options.link_ns > 0 ? 1 : 0)
+        << " link_fixed_ns=" << options.link_fixed_ns
+        << " (link_fixed_ns per message + link_ns per item: transferred defects on seam fusions, phase-2 jobs"
+           " and shell fusions, shell edges sent to the host, nodes on hand-offs (a round trip), sources"
+           " notified across cubes)\n";
+    log << "transfer_cost_modelled=" << (options.link_ns > 0 || options.link_fixed_ns > 0 ? 1 : 0)
         << " warm_cache_caveat=1 evicting_truncated_components=1\n";
     log << "timed_region_input=compute_seeded_detection_events + build_ball_graph on the FULL strip's ball tables,"
            " the per-cube/per-seam edge split, the edge-list sort (--sort), the per-edge observable masks, the"

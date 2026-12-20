@@ -37,7 +37,9 @@ run_corpus() {
     fi
     rm -rf "$dir"
     echo "start $dir $(date +%T)"
+    # The paper's model: the local fallback and free transfers (both are no longer the defaults).
     if "$BIN" --N "$N" --k 4,7 --d "$d" --p "$p" --T 2 --W 2 --orientation "$o" \
+        --fallback local --link-ns 0 --link-fixed-ns 0 \
         --shots "$SHOTS" --warmup 1000 --verify --jobs-log sample --out "$dir" > "$dir.stdout" 2>&1; then
         echo "done  $dir $(date +%T)"
     else
