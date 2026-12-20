@@ -65,7 +65,7 @@ void PieceBuildScratch::size_for_shot(size_t entries, size_t num_nodes) {
         cursor.resize(num_nodes, 0);
 }
 
-void FusionInstance::attach(pm::Mwpm& instance, size_t num_nodes, horizon_int T) {
+void FusionInstance::attach(pm::Mwpm& instance, size_t num_nodes, horizon_int T, bool cap_as_boundary) {
     mwpm = &instance;
     horizon = T;
     // The offsets are rewritten per shot by `size_mask_for_shot`; all this has to leave behind is a
@@ -77,7 +77,10 @@ void FusionInstance::attach(pm::Mwpm& instance, size_t num_nodes, horizon_int T)
     // The cap replaces the global horizon rather than joining it: the clock is shared by every
     // piece of the shot and bounds nothing about any single defect's dual.
     instance.flooder.horizon = pm::NO_HORIZON;
-    instance.flooder.dual_cap = T;
+    //
+    // With `cap_as_boundary` there is no cap event at all: the caller's virtual boundary slots carry
+    // the constraint, and `horizon` above is kept only for reporting and the debug feasibility check.
+    instance.flooder.dual_cap = cap_as_boundary ? pm::NO_HORIZON : T;
     instance.flooder.dual_cap_hit = false;
 }
 
@@ -217,7 +220,10 @@ void inject_detection_event(pm::Mwpm& mwpm, horizon_int horizon, uint32_t node_i
     region->alt_tree_node = mwpm.node_arena.alloc_constructed(region);
     flooder.do_region_created_at_empty_detector_node(*region, flooder.graph.nodes[node_index]);
     // A fresh defect sits in no blossom, so its frozen part is zero and its cap is the full `T`.
-    flooder.schedule_dual_cap_event(*region, 0);
+    // Without a cap event (`attach(..., cap_as_boundary = true)`) there is nothing to schedule, and
+    // `schedule_dual_cap_event` is only legal while a cap is installed.
+    if (flooder.dual_cap != pm::NO_HORIZON)
+        flooder.schedule_dual_cap_event(*region, 0);
 }
 
 TimelineStatus run_until_settled(pm::Mwpm& mwpm) {
@@ -294,8 +300,17 @@ bool set_boundary_and_release(pm::Mwpm& mwpm, uint32_t u, pm::weight_int weight,
     return true;
 }
 
-pm::MatchingResult extract_root(pm::Mwpm& mwpm, const uint32_t* defects, size_t count) {
+namespace {
+
+template <bool ReportCap>
+pm::MatchingResult extract_root_impl(
+    pm::Mwpm& mwpm,
+    const uint32_t* defects,
+    size_t count,
+    const uint8_t* boundary_is_virtual,
+    std::vector<uint32_t>* cap_matched) {
     pm::MatchingResult result;
+    const pm::DetectorNode* base = mwpm.flooder.graph.nodes.data();
     for (size_t i = 0; i < count; i++) {
         pm::DetectorNode& node = mwpm.flooder.graph.nodes[defects[i]];
         pm::GraphFillRegion* region = node.region_that_arrived_top;
@@ -306,9 +321,33 @@ pm::MatchingResult extract_root(pm::Mwpm& mwpm, const uint32_t* defects, size_t 
         assert(
             (region->match.region != nullptr || region->match.edge.loc_from != nullptr) &&
             "a settled region is neither matched nor in a tree");
+        if constexpr (ReportCap) {
+            // A boundary match names the defect whose boundary half-edge holds it in `loc_from`;
+            // read it before the shatter resets the region.
+            if (region->match.region == nullptr) {
+                uint32_t holder = (uint32_t)(region->match.edge.loc_from - base);
+                if (boundary_is_virtual[holder])
+                    cap_matched->push_back(holder);
+            }
+        }
         result += mwpm.shatter_blossom_and_extract_matches(region);
     }
     return result;
+}
+
+}  // namespace
+
+pm::MatchingResult extract_root(pm::Mwpm& mwpm, const uint32_t* defects, size_t count) {
+    return extract_root_impl<false>(mwpm, defects, count, nullptr, nullptr);
+}
+
+pm::MatchingResult extract_root(
+    pm::Mwpm& mwpm,
+    const uint32_t* defects,
+    size_t count,
+    const uint8_t* boundary_is_virtual,
+    std::vector<uint32_t>& cap_matched) {
+    return extract_root_impl<true>(mwpm, defects, count, boundary_is_virtual, &cap_matched);
 }
 
 bool feasibility_holds(

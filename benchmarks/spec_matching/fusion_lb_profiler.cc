@@ -25,18 +25,31 @@
 ///
 /// ```
 ///   sparse_k = makespan of the simulated schedule (preprocessing, leaves, fusions, extraction, combine)
-///   system   = escalated ? fallback : min(fallback, sparse_k)
 /// ```
 ///
-/// `fallback` is the stock decoder on the full detector graph `G`, timed on its own core outside
-/// the `k`.
+/// ## The dual cutoff is a boundary edge, and there is no stock fallback core
+///
+/// The cap `Y(u) <= T` is enforced as the dual constraint of a **virtual boundary edge** of weight
+/// `T` on every defect, not as a flooder event that aborts the solve (see "The dual cutoff as a
+/// boundary edge" in `fusion_solve.h`). Every defect's boundary slot is `min(w_b(u), cut dummy, T)`;
+/// a slot that is not the real code boundary is *virtual* and carries no observable. Every leaf
+/// and every fusion therefore runs to completion, and the certificate is read at extraction: a
+/// shot **escalates** when some root ends with a region matched to the boundary through a virtual
+/// slot, which at a root can only be the cap. The defects holding those matches are what a later
+/// shell step would raise to a larger cap; their count is `n_cap_matched`.
+///
+/// The stock-PyMatching fallback core is gone from the model. An escalated shot has no exact
+/// answer in this binary: its `sparse_k` is the time at which escalation is *known* (every job has
+/// run), which is when a shell step would start. `agg.json` keeps the two populations apart
+/// (`sparse_k` over certified shots, `sparse_k_escalated` over escalated ones). The stock decode on
+/// `G` survives only as an **untimed** exactness reference under `--verify`.
 ///
 /// ## Execution and memory model — `fusion_k_core_model`
 ///
 /// **One thread; no thread is ever spawned.** Every unit of work runs on the profiling thread and is
 /// timed with `hires_timer.h`'s thread-CPU clock; a simulated list scheduler places those
-/// measurements on `k` solver cores plus one resource-manager core plus one fallback core, and the
-/// per-shot figure is the makespan of that schedule.
+/// measurements on `k` solver cores plus one resource-manager core, and the per-shot figure is the
+/// makespan of that schedule.
 ///
 /// **One shared solver instance per shot.** A shot's whole `H` — every region, every event queue —
 /// lives in one `BallMwpm` that every simulated core addresses directly. Nothing is copied between
@@ -85,7 +98,9 @@
 ///     refused edge is assigned to the internal node that is the lowest common ancestor of its two
 ///     pieces' leaves once the tree is finished. That node is by definition the fusion at which the
 ///     edge becomes interior, so the lists are the same lists.
-///  5. **An escalating shot stops where it escalated (§5).** The design runs the remaining jobs
+///  5. **[Superseded by the cap-as-boundary change: no job truncates any more, every shot runs to
+///     `COMBINE`, and escalation is read at extraction. Kept for the record.]**
+///     **An escalating shot stops where it escalated (§5).** The design runs the remaining jobs
 ///     after a `TRUNCATED` one "so per-node numbers are complete". A truncated node leaves
 ///     alternating trees standing and a primal-dual state that §4.4 is not defined on, so fusing
 ///     into it is not a measurement of anything a decoder would do. The shot is abandoned at the
@@ -116,7 +131,9 @@
 ///     `fusion::even_dummy_weight`, and `fusion::align_clock_for_new_growth` for the other half of
 ///     the same rule: growth also has to *begin* on an even clock, which it does because the queue is
 ///     drained between one solve and the next and the clock can be nudged there for free.
-///  9. **§8's escalation clause is counted, not asserted.** The design asks `--verify` to check that
+///  9. **[With the cap as a boundary edge the escalation test is terminal, so it is a property of
+///     the problem up to ties, and the divergence counters below are expected to be ~0.]**
+///     **§8's escalation clause is counted, not asserted.** The design asks `--verify` to check that
 ///     the fused solve and the monolithic one "both escalate or neither does". That is not a
 ///     theorem, and it fails on real shots: truncation at `T` is a property of the *trajectory* the
 ///     solver takes, not of the problem, and a fused solve takes a different trajectory — its pieces
@@ -147,10 +164,10 @@
 ///   [ DISPATCH ]  on the manager core, once per assigned job: the ready-heap pop and the core pick
 ///   [ LEAF(i) ]   build_piece(i) then solve_piece(i), two regions   on one solver core
 ///   [ FUSE(p) ]   fuse(p)                                                   on a solver core
-///   [ EXTRACT(r) ] extract(r)                              on r's core, no dispatch charged
+///   [ EXTRACT(r) ] extract(r), and the certificate: which regions hold a cap match
+///                                                          on r's core, no dispatch charged
 ///   [ COMBINE ]   XOR of root observable masks, sum of root weights         on the manager core
-///   [ FALLBACK ]  pm::decode_detection_events on G from the full syndrome   on the fallback core
-///     the monolithic cross-check under --verify                                    NOT timed
+///     the monolithic and stock-on-G cross-checks under --verify                    NOT timed
 ///     abandon_shot / reset_for_next_shot                                           NOT timed
 /// ```
 ///
@@ -609,8 +626,13 @@ struct ShotMeasurement {
     uint32_t n_def{0};
     uint32_t n_edges{0};
     uint8_t escalated{0};
-    /// 0 = none, 1 = a leaf truncated, 2 = a fusion truncated.
+    /// 0 = none, 3 = some root holds a cap match (the only escalation the cap-as-boundary solve
+    /// produces). 1 = a leaf, 2 = a fusion left an alternating tree standing: impossible when every
+    /// defect has a boundary slot, and counted rather than asserted so a regression shows up.
     uint8_t escalation_site{0};
+    /// Regions matched to the boundary through a virtual slot, over all roots: the defects a shell
+    /// step would have to raise. Zero on a certified shot.
+    uint32_t n_cap_matched{0};
     uint32_t n_pieces{0};
     uint32_t largest_piece{0};
     uint32_t n_refused{0};
@@ -644,8 +666,6 @@ struct ShotMeasurement {
     uint32_t cp_len{0};
 
     uint64_t sparse_k{0};
-    uint64_t fallback{0};
-    uint64_t system{0};
 
     /// The fused answer, for `--verify`. Not a column.
     pm::obs_int obs_mask{0};
@@ -697,8 +717,8 @@ struct RowArena {
                  << "," << m.ticks_build_sum << "," << m.ticks_solve_max << "," << m.ticks_solve_sum << ","
                  << m.ticks_fuse_max << "," << m.ticks_fuse_sum << "," << m.ticks_extract_max << "," << m.ticks_combine
                  << "," << m.cp_manager << "," << m.cp_build << "," << m.cp_leaf << "," << m.cp_fuse << ","
-                 << m.cp_extract << "," << m.cp_idle << "," << m.cp_len << "," << m.sparse_k << "," << m.fallback << ","
-                 << m.system << "\n";
+                 << m.cp_extract << "," << m.cp_idle << "," << m.cp_len << "," << m.sparse_k << "," << m.n_cap_matched
+                 << "\n";
         }
         rows_this_cell += rows.size();
         rows_total += rows.size();
@@ -744,10 +764,13 @@ struct CellAggregate {
     uint64_t escalations{0};
     uint64_t escalations_in_leaf{0};
     uint64_t escalations_in_fusion{0};
+    /// Escalations read off a cap match at extraction, and the matches themselves.
+    uint64_t escalations_cap{0};
+    uint64_t cap_matched_defects{0};
 
-    TickSeries fallback;
+    /// `sparse_k` over certified shots, and over escalated ones (the time escalation is known).
     TickSeries sparse_k;
-    TickSeries system;
+    TickSeries sparse_k_escalated;
 
     /// Means of the `ticks_*` and `cp_*` columns, over the **non-escalating** shots (deviation 5).
     uint64_t module_shots{0};
@@ -789,6 +812,8 @@ struct CellAggregate {
     int64_t build_independence_violations{0};
     int64_t built_before_fused_violations{0};
     int64_t verify_shots{0};
+    /// Certified shots whose weight was checked against stock PyMatching on `G` under `--verify`.
+    int64_t verify_stock_shots{0};
     /// §8's escalation clause, counted rather than asserted; see deviation 9.
     int64_t escalation_divergence_fused_only{0};
     int64_t escalation_divergence_fused_only_in_leaf{0};
@@ -800,9 +825,10 @@ struct CellAggregate {
         escalations = 0;
         escalations_in_leaf = 0;
         escalations_in_fusion = 0;
-        fallback.clear();
+        escalations_cap = 0;
+        cap_matched_defects = 0;
         sparse_k.clear();
-        system.clear();
+        sparse_k_escalated.clear();
         module_shots = 0;
         uf_sum = tree_sum = scatter_sum = pre_sum = dispatch_sum = 0;
         build_max_sum = build_sum_sum = solve_max_sum = solve_sum_sum = 0;
@@ -821,6 +847,7 @@ struct CellAggregate {
         build_independence_violations = 0;
         built_before_fused_violations = 0;
         verify_shots = 0;
+        verify_stock_shots = 0;
         escalation_divergence_fused_only = 0;
         escalation_divergence_fused_only_in_leaf = 0;
         escalation_divergence_fused_only_in_fusion = 0;
@@ -895,7 +922,8 @@ std::string stamp() {
 /// The whole of one `(d, p, T, k)` cell's per-shot work, and the only place a clock is read.
 struct CellRunner {
     BallDecoder* decoder{nullptr};
-    pm::Mwpm* fallback_instance{nullptr};
+    /// Stock PyMatching on `G`, used **only** as the untimed exactness reference of `--verify`.
+    pm::Mwpm* stock_instance{nullptr};
     Cut* cut{nullptr};
     /// The shared instance: one `BallMwpm` holding the shot's whole `H`.
     BallMwpm* shared{nullptr};
@@ -933,9 +961,18 @@ struct CellRunner {
     std::vector<uint32_t> extract_of_node;
     /// Per-root extraction results, reduced by `COMBINE`.
     std::vector<pm::MatchingResult> root_results;
+    /// The defects whose virtual (cap) slot holds a boundary match at extraction, over all roots of
+    /// the shot. Filled by the `EXTRACT` jobs; non-empty means the shot escalates.
+    std::vector<uint32_t> cap_matched;
+    /// The cap `T` as a boundary weight, set from `decoder->horizon` before every cell.
+    pm::weight_int cap_weight{0};
 
-    /// The fallback's output buffer. Zeroed before the region, never inside it.
+    /// The stock reference's output buffer under `--verify`.
     std::vector<uint8_t> obs_bytes;
+    /// The monolithic reference's virtual-slot flags under `--verify`.
+    std::vector<uint8_t> reference_virtual;
+    /// Cap matches of the monolithic reference under `--verify`.
+    std::vector<uint32_t> reference_cap_matched;
     /// All of `H`'s defects, for the monolithic reference.
     std::vector<uint32_t> all_defects;
 
@@ -1049,17 +1086,24 @@ struct CellRunner {
         if (threshold == 0)
             threshold = 1;
 
+        // Every defect starts with the cap as its boundary slot: virtual, weight `T`. `via_dummy`
+        // means "virtual" from here on — a cut's dummy or the cap — and either way carries no
+        // observable.
         for (uint32_t i = 0; i < n; i++) {
             c.parent[i] = i;
             c.set_size[i] = 1;
             c.w_boundary[i] = WEIGHT_INF;
-            c.bnd[i] = WEIGHT_INF;
-            c.via_dummy[i] = 0;
+            c.bnd[i] = cap_weight;
+            c.via_dummy[i] = 1;
         }
         // `H` gives a defect at most one boundary edge, so this is a fill rather than a reduction.
+        // `H` only has boundary edges of weight `<= T`, so the real boundary always wins the slot,
+        // ties included: an edge of weight exactly `T` is a real edge of `H`.
         for (const BallBoundaryEdge& edge : h.boundary_edges) {
+            assert(edge.w_int <= cap_weight && "H has a boundary edge longer than T");
             c.w_boundary[edge.i] = edge.w_int;
             c.bnd[edge.i] = edge.w_int;
+            c.via_dummy[edge.i] = 0;
         }
 
         c.refused.clear();
@@ -1329,9 +1373,9 @@ struct CellRunner {
         // endpoint pieces, once each, since each endpoint writes its own adjacency entry.
         for (uint32_t i = 0; i <= c.n_pieces; i++)
             c.piece_edge_offsets[i] = 0;
-        // The boundary half-edge, where there is one, is adjacency entry 0. `bnd` only ever rises at
-        // a fusion, and only as far as `w_boundary`, so a defect that has no slot here never gains
-        // one and a defect that has one never loses it.
+        // The boundary half-edge is adjacency entry 0. With the cap as a boundary edge every defect
+        // has one (`bnd <= T` always), and a fusion only ever raises it as far as
+        // `min(w_boundary, T)`, so no defect gains or loses the slot.
         for (uint32_t v = 0; v < n; v++)
             c.node_degree[v] = c.bnd[v] == WEIGHT_INF ? 0 : 1;
         for (uint32_t e = 0; e < m; e++) {
@@ -1457,7 +1501,10 @@ struct CellRunner {
                     wmin = std::min(wmin, other.w_int);
                 }
                 pm::weight_int half = wmin == WEIGHT_INF ? WEIGHT_INF : fus::even_dummy_weight(wmin);
-                pm::weight_int want = std::min(c.w_boundary[u], half);
+                // The cap is the floor under every slot: once the last crossing edge at `u` is
+                // gone, a defect with no real boundary falls back to the cap, not to "no boundary".
+                pm::weight_int want = std::min(std::min(c.w_boundary[u], half), cap_weight);
+                // Virtual unless the real boundary is what holds the slot.
                 bool dummy = want < c.w_boundary[u];
                 // The bookkeeping is updated whether or not the instance is touched: `want` can
                 // equal the current `bnd` and still stop being a dummy, when the last crossing edge
@@ -1470,11 +1517,9 @@ struct CellRunner {
                 c.via_dummy[u] = dummy ? 1 : 0;
                 if (want == previous && dummy == was_dummy)
                     continue;
-                pm::weight_int weight = want == WEIGHT_INF ? fusion->unreachable_boundary_weight() : want;
-                // A dummy carries no observable, and neither does an unreachable edge; only a real
-                // code boundary does.
-                pm::obs_int obs = (dummy || want == WEIGHT_INF) ? (pm::obs_int)0 : c.obs_boundary[u];
-                if (fus::set_boundary_and_release(shared->mwpm, u, weight, obs))
+                // A virtual slot (dummy or cap) carries no observable; only a real code boundary does.
+                pm::obs_int obs = dummy ? (pm::obs_int)0 : c.obs_boundary[u];
+                if (fus::set_boundary_and_release(shared->mwpm, u, want, obs))
                     released++;
             }
         }
@@ -1580,6 +1625,7 @@ struct CellRunner {
         // ---- The schedule, driven event by event.
         bool escalated = false;
         uint32_t released = 0;
+        cap_matched.clear();
         for (size_t core = 0; core < k; core++) {
             core_free[core] = 0;
             core_last_job[core] = NONE;
@@ -1720,7 +1766,9 @@ struct CellRunner {
             check_feasibility(job, status);
 
             if (status == TimelineStatus::TRUNCATED) {
-                // Deviation 5: the shot escalates here and stops here. Its `sparse_k` is not used.
+                // Cannot happen with a boundary slot on every defect (a perfect matching always
+                // exists and no cap event is installed). Kept, and counted as site 1/2, so that a
+                // regression is visible rather than silently mis-timed.
                 escalated = true;
                 out.escalation_site = job.kind == JobKind::LEAF ? 1 : 2;
                 break;
@@ -1729,11 +1777,19 @@ struct CellRunner {
         }
 
         out.n_released = released;
+        // The certificate: a root whose region is matched through a virtual slot is not optimal on
+        // `G`. Every job has run, so the schedule below is complete and `sparse_k` is when this is
+        // known.
+        out.n_cap_matched = (uint32_t)cap_matched.size();
+        if (!escalated && !cap_matched.empty()) {
+            escalated = true;
+            out.escalation_site = 3;
+        }
         out.escalated = escalated ? 1 : 0;
 
-        if (escalated) {
-            // The instance keeps a shot's worth of regions and standing trees; `abandon_shot` is
-            // `Mwpm::reset`, which sweeps `H`'s node vector, and is outside every region.
+        if (escalated && out.escalation_site != 3) {
+            // A truncated job (site 1/2) left standing trees; `abandon_shot` is `Mwpm::reset`, which
+            // sweeps `H`'s node vector, and is outside every region.
             abandon_shot(shared->mwpm);
             out.sparse_k = 0;
         } else {
@@ -1745,17 +1801,8 @@ struct CellRunner {
             // Every region was handed back by the extractions, so the cheap reset is the right one.
             reset_for_next_shot(shared->mwpm);
         }
-        // No `detach` here: the mask and the dual cap are installed once at startup now, and the
-        // next shot's builds write straight into the same arenas.
-
-        // ---- FALLBACK, on its own core, on every shot so that `min(fallback, sparse_k)` exists.
-        std::fill(obs_bytes.begin(), obs_bytes.end(), (uint8_t)0);
-        pm::total_weight_int fallback_weight = 0;
-        uint64_t f0 = tick();
-        pm::decode_detection_events(*fallback_instance, shot, obs_bytes.data(), fallback_weight, false);
-        uint64_t f1 = tick();
-        out.fallback = f1 - f0;
-        out.system = out.escalated ? out.fallback : std::min(out.fallback, out.sparse_k);
+        // No `detach` here: the mask is installed once at startup, and the next shot's builds
+        // write straight into the same arenas.
     }
 
     /// The observable mask of a defect's own boundary edge, taken from the ball tables the same way
@@ -1834,7 +1881,7 @@ struct CellRunner {
             if (at < c.n_pieces) {
                 result += fus::extract_root(
                     shared->mwpm, c.piece_members.data() + c.piece_offsets[at],
-                    c.piece_offsets[at + 1] - c.piece_offsets[at]);
+                    c.piece_offsets[at + 1] - c.piece_offsets[at], c.via_dummy.data(), cap_matched);
                 continue;
             }
             walk_stack.push_back(c.tree_child1[at]);
@@ -2302,31 +2349,53 @@ struct CellRunner {
         }
     }
 
-    /// §8. The monolithic solve of the whole of `H` under the same dual cap, on its own instance and
-    /// outside every timed region.
+    /// §8. The monolithic solve of the whole of `H` with the same cap as a boundary edge, on its own
+    /// instance and outside every timed region; and, on a certified shot, stock PyMatching on `G`.
     ///
-    /// **The weight identity is the gate** and a mismatch throws. Observable masks are deliberately
-    /// not compared: on a shot with tied optimal matchings the fused trajectory may select a
-    /// different optimum, and selecting a different optimum is not a bug.
+    /// **Two weight identities are the gate**, and a mismatch throws. Observable masks are
+    /// deliberately not compared: on a shot with tied optimal matchings the fused trajectory may
+    /// select a different optimum, and selecting a different optimum is not a bug.
     ///
-    /// The escalation decision is **counted, not asserted** — deviation 9. It is not an identity:
-    /// truncation at `T` is a property of the trajectory the solver takes, not of the problem, and
-    /// the fused trajectory is a different one. Both directions are safe. A shot the fused solve
-    /// escalates is decoded by the fallback on `G`, which is exact. A shot it completes carries its
-    /// own certificate — a feasible dual for `H` with every dual at most `T`, and a perfect matching
-    /// on tight edges — and every dual being at most `T` is precisely what makes `H`'s `2T` edge set
-    /// sufficient, so the answer is a global minimum-weight matching whatever the monolithic
-    /// trajectory did. The two counters therefore record a difference in escalation *rate*, which is
-    /// a latency question, and not a difference in correctness.
-    void verify_shot(const BallGraph& h, uint64_t shot_index, const ShotMeasurement& m, CellAggregate& aggregate) {
+    ///  1. On **every** shot, escalated or not, the fused and the monolithic solve are two
+    ///     trajectories of blossom on the same problem — `H` plus a virtual boundary edge of weight
+    ///     `T` on every defect without a real one — so their total weights, cap matches included,
+    ///     are the same optimum.
+    ///  2. On a certified shot, that weight is stock PyMatching's on `G`. This is the exactness claim.
+    ///
+    /// The escalation decision is still **counted**, not asserted, but with the cap as a boundary
+    /// edge it is no longer trajectory-dependent: given identity 1, a divergence means the problem
+    /// has two optimal matchings of equal weight, one using `∂*` and one not — a tie such as
+    /// `d(u, v) = 2T` against two cap matches of `T`. Both directions are safe: a certified answer
+    /// carries its own certificate, and an escalated shot is merely sent to a larger cap.
+    void verify_shot(
+        const std::vector<uint64_t>& shot,
+        const BallGraph& h,
+        uint64_t shot_index,
+        const ShotMeasurement& m,
+        CellAggregate& aggregate) {
         uint32_t n = (uint32_t)h.num_nodes();
         reference->rebuild(decoder->tables, h, decoder->arena, nullptr);
         pm::Mwpm& mono = reference->mwpm;
         mono.flooder.edge_mask = nullptr;
         mono.flooder.edge_mask_offsets = nullptr;
         mono.flooder.horizon = pm::NO_HORIZON;
-        mono.flooder.dual_cap = decoder->horizon;
+        mono.flooder.dual_cap = pm::NO_HORIZON;
         mono.flooder.dual_cap_hit = false;
+
+        // The same cap as a boundary edge: every defect without a real boundary edge in `H` gets a
+        // virtual one of weight `T` at neighbour index 0. Untimed, so the O(degree) front insert is
+        // fine here.
+        reference_virtual.assign(n, 0);
+        for (uint32_t v = 0; v < n; v++) {
+            pm::DetectorNode& node = mono.flooder.graph.nodes[v];
+            if (!node.neighbors.empty() && node.neighbors[0] == nullptr)
+                continue;
+            node.neighbors.insert(node.neighbors.begin(), nullptr);
+            node.neighbor_weights.insert(node.neighbor_weights.begin(), cap_weight);
+            node.neighbor_observables.insert(node.neighbor_observables.begin(), (pm::obs_int)0);
+            node.neighbor_implied_weights.resize(node.neighbors.size());
+            reference_virtual[v] = 1;
+        }
 
         all_defects.clear();
         for (uint32_t v = 0; v < n; v++)
@@ -2337,13 +2406,25 @@ struct CellRunner {
         bool reference_escalated = status == TimelineStatus::TRUNCATED;
         pm::total_weight_int reference_weight = 0;
         if (!reference_escalated) {
-            pm::MatchingResult result = fus::extract_root(mono, all_defects.data(), all_defects.size());
+            reference_cap_matched.clear();
+            pm::MatchingResult result = fus::extract_root(
+                mono, all_defects.data(), all_defects.size(), reference_virtual.data(), reference_cap_matched);
             reference_weight = result.weight;
+            reference_escalated = !reference_cap_matched.empty();
             reset_for_next_shot(mono);
         } else {
             abandon_shot(mono);
         }
-        mono.flooder.dual_cap = pm::NO_HORIZON;
+
+        // Identity 1. A fused shot that truncated (site 1/2, impossible here) has no weight to
+        // compare, and neither has a reference that did.
+        bool fused_has_weight = !m.escalated || m.escalation_site == 3;
+        if (fused_has_weight && status != TimelineStatus::TRUNCATED && reference_weight != m.weight) {
+            throw std::runtime_error(
+                "verify: fused weight on H + cap " + std::to_string((long long)m.weight) +
+                " != monolithic " + std::to_string((long long)reference_weight) + " at shot " +
+                std::to_string(shot_index));
+        }
 
         if (m.escalated && !reference_escalated) {
             aggregate.escalation_divergence_fused_only++;
@@ -2357,12 +2438,19 @@ struct CellRunner {
             aggregate.escalation_divergence_monolithic_only++;
             return;
         }
-        if (!reference_escalated && reference_weight != m.weight) {
+        if (m.escalated)
+            return;
+        // Identity 2, the exactness claim itself: a certified shot's weight is stock PyMatching's on `G`.
+        std::fill(obs_bytes.begin(), obs_bytes.end(), (uint8_t)0);
+        pm::total_weight_int stock_weight = 0;
+        pm::decode_detection_events(*stock_instance, shot, obs_bytes.data(), stock_weight, false);
+        if (stock_weight != m.weight) {
             throw std::runtime_error(
-                "verify: fused matching weight " + std::to_string((long long)m.weight) +
-                " != monolithic " + std::to_string((long long)reference_weight) + " at shot " +
+                "verify: certified matching weight " + std::to_string((long long)m.weight) +
+                " != stock PyMatching on G " + std::to_string((long long)stock_weight) + " at shot " +
                 std::to_string(shot_index));
         }
+        aggregate.verify_stock_shots++;
     }
 };
 
@@ -2404,14 +2492,14 @@ void write_aggregate(std::ofstream& out, const Options& options, const std::vect
     out << "  \"sort_edges\": " << (options.sort_edges ? "true" : "false") << ",\n";
     out << "  \"verify\": " << (options.verify ? "true" : "false") << ",\n";
     out << "  \"module_means_over\": \"non-escalating shots only (deviation 5)\",\n";
+    out << "  \"dual_cutoff\": \"boundary_edge\",\n";
+    out << "  \"stock_fallback\": false,\n";
     out << "  \"cells\": [\n";
     for (size_t i = 0; i < cells.size(); i++) {
         const CellAggregate& cell = cells[i];
         std::ostringstream key;
         key << "d=" << cell.distance << ",p=" << fmt_g(cell.noise) << ",T=" << fmt_g(cell.horizon)
             << ",k=" << cell.cores;
-        double fallback_mean = cell.fallback.mean();
-        double system_mean = cell.system.mean();
         out << "    {\n";
         out << "      \"cell\": \"" << key.str() << "\",\n";
         out << "      \"d\": " << cell.distance << ", \"p\": " << fmt_g(cell.noise)
@@ -2419,10 +2507,11 @@ void write_aggregate(std::ofstream& out, const Options& options, const std::vect
             << ", \"alpha\": " << fmt_g(cell.alpha) << ",\n";
         out << "      \"shots\": " << cell.shots << ", \"escalations\": " << cell.escalations
             << ", \"escalations_in_leaf\": " << cell.escalations_in_leaf
-            << ", \"escalations_in_fusion\": " << cell.escalations_in_fusion << ",\n";
-        write_series(out, "fallback", cell.fallback, ",");
+            << ", \"escalations_in_fusion\": " << cell.escalations_in_fusion
+            << ", \"escalations_cap\": " << cell.escalations_cap
+            << ", \"cap_matched_defects\": " << cell.cap_matched_defects << ",\n";
         write_series(out, "sparse_k", cell.sparse_k, ",");
-        write_series(out, "system", cell.system, ",");
+        write_series(out, "sparse_k_escalated", cell.sparse_k_escalated, ",");
         uint64_t module_shots = cell.module_shots;
         out << "      \"module_means\": {\"uf\": " << fmt_g(mean_of(cell.uf_sum, module_shots))
             << ", \"tree\": " << fmt_g(mean_of(cell.tree_sum, module_shots))
@@ -2445,7 +2534,6 @@ void write_aggregate(std::ofstream& out, const Options& options, const std::vect
             << ", \"extract\": " << fmt_g(mean_of(cell.cp_extract_sum, module_shots))
             << ", \"idle\": " << fmt_g(mean_of(cell.cp_idle_sum, module_shots))
             << ", \"len\": " << fmt_g(mean_of(cell.cp_len_sum, module_shots)) << "},\n";
-        out << "      \"speedup_mean\": " << fmt_g(system_mean > 0 ? fallback_mean / system_mean : 0.0) << ",\n";
         write_histogram(out, "n_pieces_hist", cell.n_pieces_hist, ",");
         write_histogram(out, "tree_depth_hist", cell.tree_depth_hist, ",");
         write_histogram(out, "max_fusion_boundary_hist", cell.max_fusion_boundary_hist, ",");
@@ -2453,6 +2541,7 @@ void write_aggregate(std::ofstream& out, const Options& options, const std::vect
         out << "      \"raw_truncated_at_shot\": " << cell.raw_truncated_at_shot << ",\n";
         out << "      \"determinism_check\": " << cell.determinism_check << ",\n";
         out << "      \"verify_shots\": " << cell.verify_shots
+            << ", \"verify_stock_shots\": " << cell.verify_stock_shots
             << ", \"escalation_divergence_fused_only\": " << cell.escalation_divergence_fused_only
             << ", \"escalation_divergence_fused_only_in_leaf\": " << cell.escalation_divergence_fused_only_in_leaf
             << ", \"escalation_divergence_fused_only_in_fusion\": " << cell.escalation_divergence_fused_only_in_fusion
@@ -2518,7 +2607,8 @@ Digest run_cell(
             runner.check_structure(
                 runner.decoder->arena.graph, aggregate.threshold_violations, aggregate.cut_on_heaviest_violations);
             if (options.verify) {
-                runner.verify_shot(runner.decoder->arena.graph, shot_index, measurement, aggregate);
+                runner.verify_shot(
+                    sampler.shots[i], runner.decoder->arena.graph, shot_index, measurement, aggregate);
                 aggregate.verify_shots++;
             }
 
@@ -2549,8 +2639,11 @@ Digest run_cell(
                 aggregate.escalations_in_leaf++;
             else if (measurement.escalation_site == 2)
                 aggregate.escalations_in_fusion++;
-            aggregate.fallback.add(measurement.fallback);
-            aggregate.system.add(measurement.system);
+            else if (measurement.escalation_site == 3)
+                aggregate.escalations_cap++;
+            aggregate.cap_matched_defects += measurement.n_cap_matched;
+            if (measurement.escalated && measurement.escalation_site == 3)
+                aggregate.sparse_k_escalated.add(measurement.sparse_k);
             if (!measurement.escalated) {
                 aggregate.sparse_k.add(measurement.sparse_k);
                 aggregate.module_shots++;
@@ -2644,9 +2737,9 @@ void run_dp_cell(
     decoder.harvester.collect_diagnostics = false;
     decoder.harvester.use_legacy_enumeration = false;
 
-    // The fallback core's own instance, outside the `k` and separate from `decoder.g_mwpm`, so
-    // neither is warmed by the other.
-    pm::Mwpm fallback_instance = pm::detector_error_model_to_mwpm(sampler.dem, NUM_DISTINCT_WEIGHTS, false);
+    // Stock PyMatching on `G`, separate from `decoder.g_mwpm`: the untimed exactness reference of
+    // `--verify`, and nothing else. There is no fallback core in the model.
+    pm::Mwpm stock_instance = pm::detector_error_model_to_mwpm(sampler.dem, NUM_DISTINCT_WEIGHTS, false);
 
     const pm::MatchingGraph& g_graph = decoder.g_mwpm.flooder.graph;
     size_t n_max = g_graph.nodes.size();
@@ -2688,7 +2781,7 @@ void run_dp_cell(
 
     CellRunner runner;
     runner.decoder = &decoder;
-    runner.fallback_instance = &fallback_instance;
+    runner.stock_instance = &stock_instance;
     runner.cut = &cut;
     runner.shared = &shared;
     runner.fusion = &fusion;
@@ -2705,7 +2798,9 @@ void run_dp_cell(
         // Attach once, here, not per shot: the mask arena and the dual cap are installed on the
         // instance that was sized above and is never replaced. `T` is the only thing that changes
         // across this loop, and it is what the cap is.
-        fusion.attach(shared.mwpm, n_max, decoder.horizon);
+        // The cap is a boundary edge (`cap_as_boundary`), so no cap event is installed.
+        fusion.attach(shared.mwpm, n_max, decoder.horizon, /*cap_as_boundary=*/true);
+        runner.cap_weight = (pm::weight_int)decoder.horizon;
         // `last_n` deliberately survives the `T` and `k` loops. It is what keeps "every node at or
         // above the last shot's `n` is unbuilt" true: reset it and a smaller shot would leave the
         // tail of a bigger one standing, for a later shot to build on top of.
@@ -2739,7 +2834,7 @@ void run_dp_cell(
                          "ticks_build_max,ticks_build_sum,ticks_solve_max,ticks_solve_sum,"
                          "ticks_fuse_max,ticks_fuse_sum,ticks_extract_max,ticks_combine,"
                          "cp_manager,cp_build,cp_leaf,cp_fuse,cp_extract,cp_idle,cp_len,"
-                         "ticks_sparse_k,ticks_fallback,ticks_system\n";
+                         "ticks_sparse_k,n_cap_matched\n";
             arena.out = &shots_csv;
             arena.labels = CellLabels{distance, noise, horizon, k, options.alpha};
             arena.rows_this_cell = 0;
@@ -2753,9 +2848,7 @@ void run_dp_cell(
             aggregate.cores = k;
             aggregate.alpha = options.alpha;
             aggregate.reset(n_max + 2);
-            aggregate.fallback.reserve(options.shots);
             aggregate.sparse_k.reserve(options.shots);
-            aggregate.system.reserve(options.shots);
 
             log << "  cell T=" << horizon << " k=" << k << " T_weight_units=" << horizon * unit
                 << " T_int=" << (int64_t)decoder.horizon << " started=" << stamp() << "\n";
@@ -2892,8 +2985,14 @@ int main(int argc, char** argv) {
     log << "threads=1 (no thread is ever spawned)\n";
     log << "fusion_k_core_model=1: one shared pm::Mwpm holds the shot's whole H; every unit of work"
            " runs on the profiling thread and is timed, and a simulated list scheduler places those"
-           " measurements on k solver cores plus one manager core plus one fallback core. sparse_k is"
-           " the makespan of that schedule.\n";
+           " measurements on k solver cores plus one manager core. sparse_k is the makespan of that"
+           " schedule. There is no fallback core.\n";
+    log << "dual_cutoff=boundary_edge: every defect's boundary slot is min(w_b, cut dummy, T); a slot"
+           " that is not the real boundary is virtual and carries no observable. No cap event is"
+           " installed, every leaf and fusion runs to completion, and a shot escalates iff some root"
+           " ends with a region matched through a virtual slot (n_cap_matched > 0). An escalated"
+           " shot's sparse_k is the time escalation is known; agg.json reports it separately as"
+           " sparse_k_escalated.\n";
     log << "shared_instance=1, transfer_cost_modelled=0: nothing is copied between cores and the"
            " cache-miss cost of touching another core's data is NOT modelled.\n";
     log << "warm_cache_caveat=1: a unit of work executed immediately after another sees a warmer"
@@ -2959,7 +3058,8 @@ int main(int argc, char** argv) {
            " built, and the crossing edge is masked, so the flooder never follows it before the"
            " fusion that unmasks it - by which time both sides are built.\n";
     log << "timed_region_leaf=solve_piece(i): inject the piece's defects at the shared clock, then"
-           " run the flooder until every region of the piece is matched or a dual cap fires. The"
+           " run the flooder until every region of the piece is matched (to a region, the real"
+           " boundary, a cut dummy or the cap). The"
            " build above and this are two consecutive regions on one core and the leaf's duration is"
            " their sum; ticks_build_* and ticks_solve_* report them separately, as do cp_build and"
            " cp_leaf.\n";
@@ -2967,13 +3067,10 @@ int main(int argc, char** argv) {
            " dummies they stood for, release the regions those dummies held matched, run the"
            " flooder\n";
     log << "timed_region_extract=extract(r): shatter and accumulate the observable mask and weight"
-           " of the root's matched pairs\n";
+           " of the root's matched pairs, and record every region matched through a virtual slot"
+           " (the certificate)\n";
     log << "timed_region_combine=XOR of the root observable masks, sum of the root weights\n";
-    log << "timed_region_fallback=pm::decode_detection_events on G from the FULL syndrome, on its"
-           " own instance, run on every shot (not only escalating ones)\n";
     log << "sparse_k=finish time of COMBINE in the simulated schedule\n";
-    log << "system=escalated ? fallback : min(fallback, sparse_k); nothing else in this artifact is"
-           " called system\n";
     log << "horizon_definition=a cap on DUALS, not on the clock: the run escalates when a growing"
            " region would take some member defect's dual past T. Enforced per region, because pieces"
            " share one clock and released regions resume with radii they earned earlier, so the"
@@ -3058,10 +3155,16 @@ int main(int argc, char** argv) {
         << " (leaf cost exponent for the scheduler's priority; at alpha = 1 the leaf cost is the"
            " defect count and no floating-point operation is on the critical path)\n";
     log << "verify=" << (options.verify ? 1 : 0)
-        << " (per shot, the monolithic solve of the whole of H under the same dual cap, on its own"
-           " instance, untimed. The total matching WEIGHT is the gate and a mismatch aborts the run."
+        << " (per shot, the monolithic solve of the whole of H with the same cap as a boundary edge,"
+           " on its own instance, untimed; and, on certified shots, stock PyMatching on G, untimed."
+           " The total matching WEIGHT is the gate against both and a mismatch aborts the run."
            " Observable masks are NOT compared: on a shot with tied optimal matchings the fused"
            " trajectory may select a different optimum.)\n";
+    log << "deviation_9_with_cap_as_boundary=the fused and monolithic solves optimise the same"
+           " problem (H plus a virtual boundary edge of weight T on every defect without a real one),"
+           " so --verify gates on their total weights being equal on EVERY shot, escalated or not;"
+           " an escalation divergence is then necessarily a tie between an optimum that uses the cap"
+           " and one that does not. The original deviation 9 follows for the record.\n";
     log << "deviation_9=the escalation decision is COUNTED, not asserted. The design asks --verify to"
            " check that the fused and monolithic solves both escalate or neither does; that is not a"
            " theorem and it fails on real shots, because truncation at T is a property of the"
