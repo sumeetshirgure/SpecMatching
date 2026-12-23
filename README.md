@@ -181,10 +181,25 @@ data/                 small DEMs, circuits and captured shot files used by tests
 
 ## Attribution
 
-The paper for the speculation-accelerated version `specmatching` is coming out soon.
+Our preprint for SpecMatching has been on arXiv moderator hold for over a month.
+You can instead access the preprint [here](https://www.alphaxiv.org/abs/2612.specmatching-real-time-surface-code-decoding).
+If you want to cite SpecMatching please use the following alphaXiv DOI.
+```
+@misc{2612.specmatching-real-time-surface-code-decoding,
+      title={SpecMatching: Towards Real-Time Decoding of TeraQuop Regime Surface Codes},
+      author={Sumeet Shirgure and Yanzhang Zhu and Di Wu and Siyuan Niu},
+      year={2026},
+      publisher={alphaXiv},
+      doi={10.83249/nv2c-4234},
+      url={https://www.alphaxiv.org/abs/2612.specmatching-real-time-surface-code-decoding},
+}
+```
+This material is based upon work supported by the U.S. Department of Energy, Office of Science, Office of Advanced Scientific Computing Research under Award Number No.DE-SC0026525.
+Claude Opus 5.5 (by Anthropic) was used extensively to write the code.
+
 
 When using SpecMatching please also cite the original papers on the sparse/fusion blossom
-as `specmatching` is built on `pymatching` (Higgot & Gidney, 2023),
+as `SpecMatching` is built on `PyMatching` (Higgot & Gidney, 2023),
 and the divide-and-conquer decomposition follows `fusion-blossom` (Wu & Zhong, 2023).
 
 ```
