@@ -85,6 +85,40 @@ inline pm::weight_int even_dummy_weight(pm::weight_int w) {
 /// boundary is farther than `T` and no crossing edge is standing in for it.
 constexpr pm::weight_int NO_BOUNDARY_WEIGHT = std::numeric_limits<pm::weight_int>::max();
 
+/// ## The dual cutoff as a boundary edge (`attach(..., cap_as_boundary = true)`)
+///
+/// The cap `Y(u) <= T` is exactly the dual constraint of an edge of weight `T` from `u` to a
+/// virtual boundary `∂*`. So instead of a flooder event that aborts the solve when some dual would
+/// pass `T`, every defect's boundary slot is set to
+///
+/// ```
+///   min( w_b(u)               the real code boundary, present in H only when <= T,
+///        even(floor(wmin/2))  a cut's dummy, present only while a crossing edge leaves the piece,
+///        T )                  the cap, always present
+/// ```
+///
+/// and blossom runs to completion on every piece and every fusion. A slot that is not the real
+/// boundary is **virtual** and carries no observable. When a root of the fusion tree has finished,
+/// no crossing edge leaves it, so a virtual slot there is the cap and nothing else: a region
+/// matched to the boundary through a virtual slot is a defect that needed a dual larger than `T`.
+///
+/// **Certificate.** If no region of any root is matched through a virtual slot, the matching is a
+/// perfect matching of `H` on tight edges, and the dual is feasible on `H` plus the virtual edges,
+/// so every `Y(u) <= T`; every pair missing from `H` has `d > 2T >= Y(u) + Y(v)`. That is the same
+/// global-optimality argument as the dual-cap event's, with the test applied to the **terminal**
+/// state rather than to the trajectory. Whether the optimum of `H + ∂*` uses `∂*` is a property of
+/// the problem up to ties, so the fused and the monolithic solve escalate on the same shots, up to
+/// ties (`d(u, v) = 2T` against two cap matches of `T` each).
+///
+/// **Soundness of the cap as a dummy.** Fusion releases a dummy-matched region with its radius
+/// intact; the cap behaves the same way. A later step that raises the cap of a set `S` of defects
+/// from `T` to `T'` releases their cap matches (`set_boundary_and_release`) and must first insert
+/// every edge of length `<= 2T'` inside `S` and `<= T + T'` from `S` to the rest — the shell. Those
+/// edges are all longer than `2T >= b(u) + b(v)`, which is the soundness inequality of a dummy.
+///
+/// The cap weight is `T_int`, which is even by construction (`horizon.h`), so it obeys the same
+/// parity rule as `even_dummy_weight`.
+
 /// §4.1's mask arena: one byte per *directed* adjacency entry of the shared instance, laid out CSR
 /// style against `MatchingGraph::nodes`. Sized once at startup and re-offset per shot; nothing here
 /// allocates once the high-water mark is reached.
@@ -150,7 +184,14 @@ struct FusionInstance {
     /// whole `pm::Mwpm` when it has to grow the node pool, and with it the flooder holding these
     /// pointers — but with the graph built per piece (amendment 1 §3.1) there is no per-shot rebuild
     /// left to grow anything.
-    void attach(pm::Mwpm& instance, size_t num_nodes, horizon_int T);
+    ///
+    /// `cap_as_boundary` selects how `Y(u) <= T` is enforced. `false` (the default, and what the
+    /// lattice-surgery profiler uses) installs the flooder's dual-cap *event*, which stops the solve
+    /// the moment any dual would pass `T`. `true` installs no event at all: the caller instead gives
+    /// every defect a virtual boundary edge of weight at most `T` (see "The dual cutoff as a
+    /// boundary edge" near the top of this file), whose dual constraint *is* `Y(u) <= T`, and the
+    /// solve always runs to completion.
+    void attach(pm::Mwpm& instance, size_t num_nodes, horizon_int T, bool cap_as_boundary = false);
 
     /// Re-offsets the mask for a shot whose node `i` will have `degrees[i]` adjacency entries, and
     /// re-points the flooder at the arena.
@@ -310,6 +351,24 @@ bool set_boundary_and_release(pm::Mwpm& mwpm, uint32_t u, pm::weight_int weight,
 /// them. Deduplication is free: extraction resets every node it owned, so a defect whose region has
 /// already been extracted is reached with a null `region_that_arrived_top`.
 pm::MatchingResult extract_root(pm::Mwpm& mwpm, const uint32_t* defects, size_t count);
+
+/// As above, and additionally reports which regions of the root are matched to the boundary through
+/// a **virtual** slot — the cap, once the root has no crossing edge left (see "The dual cutoff as
+/// a boundary edge" near the top of this file).
+///
+/// `boundary_is_virtual[u]` is non-zero when defect `u`'s boundary slot is not the real code
+/// boundary. For every top region matched to the boundary through such a slot, the defect whose
+/// slot holds it is appended to `cap_matched`. The check is made on each region just before it is
+/// shattered, in the same pass as the extraction, so it costs one load and compare per region.
+///
+/// A non-empty `cap_matched` means the root's matching is **not** certified: its weight counts a
+/// virtual edge and must not be committed.
+pm::MatchingResult extract_root(
+    pm::Mwpm& mwpm,
+    const uint32_t* defects,
+    size_t count,
+    const uint8_t* boundary_is_virtual,
+    std::vector<uint32_t>& cap_matched);
 
 /// §11 test 1, debug builds only: every unmasked edge of the instance has non-negative slack, and
 /// every defect of `defects` has a dual of at most `T`.
