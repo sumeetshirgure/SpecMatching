@@ -97,6 +97,40 @@
 ///     phase-2 territory is unfinished or within `T` of it, so it is claimed and reset; no `H` region
 ///     is released in place, and `n_released_h` is always 0.
 ///
+/// ## Shell steps (`--fallback shell`, the default)
+///
+/// `--fallback local` is the paper's path above (truncation, groups, phase 1 and phase 2) and is
+/// kept for reproducing it. `--fallback shell` replaces all of that with `fusion_lb_profiler`'s
+/// design (see "Shell steps" there):
+///
+/// - **The cap is a boundary edge.** Every defect's slot is `min(w_b, cut dummy, T)` (the shared
+///   instance is attached with `cap_as_boundary`), so no solve truncates and every leaf, fusion and
+///   seam fusion runs to completion. Nothing is evicted and no groups form.
+/// - **Certificate, then extract.** At each strip component's root, after the seam fusions, an
+///   `EXTRACT` job first reads the terminal state (`fus::find_cap_matches`). No region matched
+///   through a virtual slot means exact, and the component is extracted at once. Otherwise it joins
+///   the escalated group and the members of its cap-matched regions become this round's sources.
+/// - **Sweeps on the fallback cores, on `G` only.** Each source `u` gets a `DIJKSTRA` job on its
+///   own cube's fallback core: a bucket-queue sweep on the strip's `G`, out to
+///   `c'(u) + max c + step`, that emits every defect pair now inside the raised caps and the real
+///   boundary if it is within `c'(u)`. No ball table is read: the fallback core sits on separate
+///   hardware and holds only `G`. A sweep that settles nodes outside its cube's preloaded region
+///   `P_c` is counted (`n_shell_handoffs`, `shell_handoff_nodes`) and charged `--link-ns` per node,
+///   standing for the frontier handed to the neighbouring fallback core.
+/// - **`PREDICT`** runs from time zero on every cube's fallback core: a defect with no `H` edge
+///   (cross-seam ones included) and no real boundary will escalate, so its sweep starts early.
+/// - **`SHELL_FUSE`**, behind a barrier on every sweep and every certificate, on one solver core of
+///   the cube of the first source, dispatched by the global manager: drop the (all-clear) edge
+///   mask, insert the shell edges, re-solve cold any already-extracted component a shell edge
+///   reaches, raise the caps, release the cap matches and resume blossom. A group `EXTRACT` on the
+///   same core re-reads the certificate; the round repeats until it holds, or
+///   `--max-shell-rounds` is hit (`unresolved`, timed as B1). Group defects living on other cubes
+///   are charged `--link-ns` once each, on the first step.
+///
+/// In the shot rows, a "truncated" cube or component is one with a cap-matched region at the first
+/// certificate (`trunc_where` = `cap`). The critical path puts `PREDICT` and `DIJKSTRA` in `cp_fb`
+/// and `SHELL_FUSE` in `cp_p2`.
+///
 /// ## Usage
 ///
 ///   lattice_surgery_profiler --N 2,4,8 --k 4,7 --d 17,25 --p 1e-3 --T 2 --shots S
@@ -104,7 +138,8 @@
 ///                            [--warmup 1000] [--seed SEED] [--preload-width W'] [--accel-ns 0]
 ///                            [--link-ns 0] [--sort] [--verify] [--check-determinism]
 ///                            [--jobs-log all|sample|none] [--allow-nonconvex]
-///                            [--convexity-sources 512] [--out DIR]
+///                            [--convexity-sources 512] [--fallback shell|local] [--shell-step 1]
+///                            [--max-shell-rounds 16] [--out DIR]
 
 #include <algorithm>
 #include <cmath>
@@ -187,6 +222,11 @@ struct Options {
     bool allow_nonconvex = false;
     /// Sources per cube for the §9.2 convexity check; 0 means every face-slab node.
     size_t convexity_sources = 512;
+    /// `shell` (the default): the dual cap is a virtual boundary edge and escalated components are
+    /// finished by shell steps; phase 1 and phase 2 are not run. `local`: the paper's path.
+    bool shell = true;
+    double shell_step = 1.0;
+    size_t max_shell_rounds = 16;
     std::string out_dir = "benchmarks/spec_matching/results/lattice_surgery_profiler";
     std::string command_line;
 };
@@ -267,6 +307,20 @@ Options parse_options(int argc, char** argv) {
                 throw std::invalid_argument("--jobs-log takes all, sample or none");
         } else if (flag == "--allow-nonconvex") {
             options.allow_nonconvex = true;
+        } else if (flag == "--fallback") {
+            std::string v = next();
+            if (v == "shell")
+                options.shell = true;
+            else if (v == "local")
+                options.shell = false;
+            else
+                throw std::invalid_argument("--fallback takes shell or local");
+        } else if (flag == "--shell-step") {
+            options.shell_step = std::stod(next());
+            if (!(options.shell_step > 0))
+                throw std::invalid_argument("--shell-step must be positive");
+        } else if (flag == "--max-shell-rounds") {
+            options.max_shell_rounds = std::stoul(next());
         } else if (flag == "--convexity-sources") {
             options.convexity_sources = std::stoul(next());
         } else if (flag == "--out" || flag == "--out-dir") {
@@ -1032,6 +1086,9 @@ enum class Kind : uint8_t {
     P2_EXTEND,
     G_COMBINE,
     DISPATCH,
+    PREDICT,
+    DIJKSTRA,
+    SHELL_FUSE,
 };
 
 const char* kind_name(Kind k) {
@@ -1070,6 +1127,12 @@ const char* kind_name(Kind k) {
             return "g_combine";
         case Kind::DISPATCH:
             return "dispatch";
+        case Kind::PREDICT:
+            return "predict";
+        case Kind::DIJKSTRA:
+            return "dijkstra";
+        case Kind::SHELL_FUSE:
+            return "shell_fuse";
     }
     return "?";
 }
@@ -1187,6 +1250,20 @@ struct ShotRow {
     pm::total_weight_int ref_weight{0};
     pm::obs_int obs_xor{0};
     pm::obs_int ref_obs{0};
+    /// `--fallback shell` only. Defects of cap-matched regions at the first certificate, steps run,
+    /// whether the shot ran out of steps, Dijkstra sources (of which predicted at time zero), shell
+    /// edges inserted, certified components re-solved cold, `G` nodes the sweeps settled, sweeps that
+    /// left their cube's preloaded region, and the nodes they settled outside it.
+    uint32_t n_cap_matched{0};
+    uint32_t shell_rounds{0};
+    uint8_t unresolved{0};
+    uint32_t n_shell_sources{0};
+    uint32_t n_predicted{0};
+    uint32_t n_shell_edges{0};
+    uint32_t n_cold_comps{0};
+    uint64_t settled_dijkstra{0};
+    uint32_t n_shell_handoffs{0};
+    uint64_t shell_handoff_nodes{0};
 };
 
 const char* trunc_where_name(uint8_t w) {
@@ -1197,6 +1274,8 @@ const char* trunc_where_name(uint8_t w) {
             return "fuse";
         case 3:
             return "seam";
+        case 4:
+            return "cap";
     }
     return "";
 }
@@ -1249,6 +1328,10 @@ struct CellAggregate {
     uint64_t shots_with_handoff{0};
     uint64_t omega_cubes_gt3{0};
     uint64_t p2_conflicts{0};
+    uint64_t unresolved{0};
+    std::vector<uint64_t> shell_rounds_hist = std::vector<uint64_t>(18, 0);
+    uint64_t cap_matched_sum{0}, shell_sources_sum{0}, predicted_sum{0}, shell_edges_sum{0}, cold_comps_sum{0};
+    uint64_t settled_dijkstra_sum{0}, shell_handoffs_sum{0}, shell_handoff_nodes_sum{0};
     uint64_t verify_shots{0};
     uint64_t weight_mismatches{0};
     uint64_t obs_mismatches{0};
@@ -1474,6 +1557,41 @@ struct ShotRunner {
     std::vector<std::pair<uint32_t, int64_t>> obstacle_shell;
     std::vector<uint64_t> fb_phase1_ticks;
 
+    // ---- `--fallback shell`
+    bool shell{false};
+    pm::weight_int cap_weight{0};
+    pm::weight_int shell_step{0};
+    uint32_t max_shell_rounds{0};
+    std::vector<uint32_t> job_accel;
+    std::vector<pm::weight_int> cap_of, cap_next;
+    pm::weight_int cap_max{0};
+    std::vector<uint32_t> round_sources;
+    std::vector<uint32_t> round_stamp;
+    uint32_t round_epoch{0};
+    std::vector<uint8_t> has_h_edge;
+    struct ShellCandidate {
+        uint32_t u;
+        uint32_t v;
+        pm::weight_int w;
+        pm::obs_int obs;
+    };
+    std::vector<ShellCandidate> candidates;
+    std::vector<pm::weight_int> found_boundary_w;
+    std::vector<pm::obs_int> found_boundary_obs;
+    std::vector<uint8_t> comp_in_group;
+    std::vector<pm::MatchingResult> comp_result;
+    std::vector<uint32_t> group_members, cold_members, cap_scratch, shell_barrier, group_checks;
+    std::vector<uint8_t> moved_charged;
+    pm::MatchingResult group_result;
+    bool unresolved{false};
+    // the fallback cores' sweep on `G`
+    std::vector<uint32_t> sdist;
+    std::vector<pm::obs_int> spath;
+    std::vector<uint32_t> stouched;
+    std::vector<std::vector<uint32_t>> sbuckets;
+    std::vector<uint32_t> ssettled;
+    uint32_t sweep_epoch{0};
+
     // ---- outputs of the shot
     ShotRow row;
     pm::MatchingResult result;
@@ -1545,6 +1663,18 @@ struct ShotRunner {
         dij.configure(corpus->g.n);
         dij2.configure(corpus->g.n);
         cube_seen.assign(corpus->g.num_cubes, 0);
+        cap_of.assign(n_max, 0);
+        cap_next.assign(n_max, 0);
+        round_stamp.assign(n_max, 0);
+        has_h_edge.assign(n_max, 0);
+        found_boundary_w.assign(n_max, WEIGHT_INF);
+        found_boundary_obs.assign(n_max, 0);
+        comp_in_group.assign(n_max, 0);
+        comp_result.assign(n_max, pm::MatchingResult());
+        moved_charged.assign(n_max, 0);
+        sdist.assign(corpus->g.n, UINT32_MAX);
+        spath.assign(corpus->g.n, 0);
+        ssettled.assign(corpus->g.n, 0);
     }
 
     void size_quotient_table(size_t m) {
@@ -1788,13 +1918,16 @@ struct ShotRunner {
             parent[v] = v;
             set_size[v] = 1;
             w_boundary[v] = WEIGHT_INF;
-            bnd[v] = WEIGHT_INF;
-            via_dummy[v] = 0;
+            // With the cap as a boundary edge every defect starts with a virtual slot of weight `T`;
+            // a real boundary edge (always `<= T` in `H`) and every dummy only ever lower it.
+            bnd[v] = shell ? cap_weight : WEIGHT_INF;
+            via_dummy[v] = shell ? 1 : 0;
         }
         for (uint32_t at = bnd_lo[c]; at < bnd_hi[c]; at++) {
             const BallBoundaryEdge& edge = h->boundary_edges[at];
             w_boundary[edge.i] = edge.w_int;
             bnd[edge.i] = edge.w_int;
+            via_dummy[edge.i] = 0;
         }
         std::vector<uint32_t>& refused = cube_refused[c];
         refused.clear();
@@ -2296,6 +2429,10 @@ struct ShotRunner {
                 }
                 pm::weight_int half = wmin == WEIGHT_INF ? WEIGHT_INF : fus::even_dummy_weight(wmin);
                 pm::weight_int want = std::min(w_boundary[u], half);
+                // The cap is the floor under every slot: a defect whose last crossing edge has gone
+                // falls back to the cap, not to "no boundary".
+                if (shell)
+                    want = std::min(want, cap_weight);
                 bool dummy = want < w_boundary[u];
                 pm::weight_int previous = bnd[u];
                 bool was_dummy = via_dummy[u] != 0;
@@ -3049,11 +3186,13 @@ struct ShotRunner {
         job_mgr_scatter.assign(N, NONE);
         job_mgr_uf.assign(N, NONE);
         job_fb_phase1.assign(N, NONE);
+        job_accel.assign(N, NONE);
 
         // ---- the per-cube managers
         for (uint32_t c = 0; c < N; c++) {
             uint32_t ja = add_job(Kind::ACCEL, CoreClass::ACC, (int32_t)c, {});
             jobs[ja].measured = (uint64_t)std::llround(accel_ns);
+            job_accel[c] = ja;
             uint64_t t0 = tick();
             mgr_uf(c);
             uint64_t t1 = tick();
@@ -3264,8 +3403,9 @@ struct ShotRunner {
         for (uint32_t comp = 0; comp < n_comps; comp++)
             row.n_trunc_components += comp_truncated[comp];
 
-        // ---- groups (deviation 5)
-        form_groups();
+        // ---- groups (deviation 5). None with `--fallback shell`: nothing truncates.
+        if (!shell)
+            form_groups();
         row.n_groups = (uint32_t)groups.size();
 
         // ---- B1, B3
@@ -3294,12 +3434,27 @@ struct ShotRunner {
             b3 = std::max(b3, t1 - t0);
         }
 
+        if (shell) {
+            // A boundary slot on every defect: a perfect matching always exists and no cap event is
+            // installed, so nothing truncates. Kept visible rather than silently mis-timed.
+            if (row.n_cubes_truncated || row.n_trunc_components)
+                dbg_invariant_violations++;
+            row.n_cubes_truncated = 0;
+            row.n_trunc_components = 0;
+            row.trunc_where = 0;
+            fb_phase1_ticks.assign(N, 0);
+            combine_deps = run_shells();
+            if (unresolved)
+                conflict = true;
+        }
+
         // ---- phase 1 on every cube that does not head a group (its state is not needed)
         std::vector<uint8_t> heads(N, 0);
         for (const Group& grp : groups)
             heads[grp.c0] = 1;
-        fb_phase1_ticks.assign(N, 0);
-        for (uint32_t c = 0; c < N; c++) {
+        if (!shell)
+            fb_phase1_ticks.assign(N, 0);
+        for (uint32_t c = 0; c < N && !shell; c++) {
             if (heads[c])
                 continue;
             PhaseOne p1 = run_phase1(c);
@@ -3331,7 +3486,7 @@ struct ShotRunner {
             corpus->fallback[grp.c0]->undo();
 
         // ---- extraction of every unclaimed root, then the combine
-        if (!conflict) {
+        if (!conflict && !shell) {
             for (uint32_t comp = 0; comp < n_comps; comp++) {
                 if (comp_claimed[comp] >= 0)
                     continue;
@@ -3421,6 +3576,353 @@ struct ShotRunner {
             row.n_reset_defects += p2.n_reset_defects;
             row.n_handoff += p2.n_handoff;
         }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // `--fallback shell`: the dual cap is a virtual boundary edge, and an escalated component is
+    // finished by shell steps (see "Shell steps" in the header).
+    // -----------------------------------------------------------------------------------------
+
+    void add_sources(const std::vector<uint32_t>& members) {
+        for (uint32_t u : members) {
+            if (round_stamp[u] == round_epoch)
+                continue;
+            round_stamp[u] = round_epoch;
+            cap_next[u] = cap_of[u] + shell_step;
+            found_boundary_w[u] = WEIGHT_INF;
+            round_sources.push_back(u);
+        }
+    }
+
+    inline bool in_round(uint32_t v) const {
+        return round_stamp[v] == round_epoch;
+    }
+
+    /// `PREDICT(c)`, on cube `c`'s fallback core from time zero: the cube's defects with no `H` edge
+    /// (cross-seam ones included) and no real boundary edge. Each is a component on its own with
+    /// nothing but the cap to match, so it will escalate and is its own source.
+    void predict_cube(uint32_t c, std::vector<uint32_t>& out) {
+        out.clear();
+        for (uint32_t v = hoff[c]; v < hoff[c + 1]; v++)
+            has_h_edge[v] = 0;
+        for (uint32_t e : cube_edges[c]) {
+            has_h_edge[h->edges[e].i] = 1;
+            has_h_edge[h->edges[e].j] = 1;
+        }
+        for (int s : {(int)c - 1, (int)c}) {
+            if (s < 0 || s + 1 >= (int)N)
+                continue;
+            for (uint32_t e : seam_edges[s]) {
+                has_h_edge[h->edges[e].i] = 1;
+                has_h_edge[h->edges[e].j] = 1;
+            }
+        }
+        for (uint32_t at = bnd_lo[c]; at < bnd_hi[c]; at++)
+            has_h_edge[h->boundary_edges[at].i] = 1;
+        for (uint32_t v = hoff[c]; v < hoff[c + 1]; v++)
+            if (!has_h_edge[v])
+                out.push_back(v);
+    }
+
+    /// One source's shell sweep, on `G`, as `fusion_lb_profiler`'s: a bucket queue of width
+    /// `w_min`, out to `c'(u) + max c + step`, emitting every defect `v` with
+    /// `c(u) + c(v) < d <= c'(u) + c(v) + step`. Returns how many nodes it settled outside the
+    /// source cube's preloaded region `P_c` — the part a real fallback core would hand to its
+    /// neighbour.
+    uint64_t shell_sweep(uint32_t u) {
+        const StripGraph& g = corpus->g;
+        const CubeRegion& region = corpus->regions[cube_of_h[u]];
+        uint32_t c_new_u = cap_next[u];
+        uint32_t c_old_u = cap_of[u];
+        uint32_t step = shell_step;
+        uint32_t limit = c_new_u + cap_max + step;
+        uint32_t src = (uint32_t)h->h_to_det[u];
+        uint32_t width = std::max<uint32_t>(1, g.w_min);
+        size_t n_buckets = (size_t)(limit / width) + 1;
+        if (sbuckets.size() < n_buckets)
+            sbuckets.resize(n_buckets);
+        for (size_t b = 0; b < n_buckets; b++)
+            sbuckets[b].clear();
+        sweep_epoch++;
+        for (uint32_t t : stouched)
+            sdist[t] = UINT32_MAX;
+        stouched.clear();
+        sdist[src] = 0;
+        spath[src] = 0;
+        stouched.push_back(src);
+        sbuckets[0].push_back(src);
+        uint32_t best_boundary = UINT32_MAX;
+        pm::obs_int best_boundary_obs = 0;
+        uint64_t settled = 0;
+        uint64_t outside = 0;
+        for (size_t b = 0; b < n_buckets; b++) {
+            std::vector<uint32_t>& bucket = sbuckets[b];
+            for (size_t at = 0; at < bucket.size(); at++) {
+                uint32_t x = bucket[at];
+                if (ssettled[x] == sweep_epoch)
+                    continue;
+                ssettled[x] = sweep_epoch;
+                uint32_t d = sdist[x];
+                settled++;
+                outside += region.in_p[x] ? 0 : 1;
+                pm::obs_int ox = spath[x];
+                uint32_t v = det_to_h[x];
+                if (v != NONE && v != u) {
+                    uint32_t c_v = cap_of[v];
+                    if (d > c_old_u + c_v && d <= c_new_u + c_v + step)
+                        candidates.push_back(ShellCandidate{u, v, (pm::weight_int)d, ox});
+                }
+                if (g.has_bnd[x] && d + g.bnd_w[x] <= c_new_u && d + g.bnd_w[x] < best_boundary) {
+                    best_boundary = d + g.bnd_w[x];
+                    best_boundary_obs = ox ^ g.bnd_obs[x];
+                }
+                for (uint32_t e = g.off[x]; e < g.off[x + 1]; e++) {
+                    uint32_t nd = d + g.w[e];
+                    uint32_t y = g.nbr[e];
+                    if (nd > limit || nd >= sdist[y])
+                        continue;
+                    if (sdist[y] == UINT32_MAX)
+                        stouched.push_back(y);
+                    sdist[y] = nd;
+                    spath[y] = ox ^ g.obs[e];
+                    sbuckets[nd / width].push_back(y);
+                }
+            }
+        }
+        if (best_boundary != UINT32_MAX) {
+            found_boundary_w[u] = (pm::weight_int)best_boundary;
+            found_boundary_obs[u] = best_boundary_obs;
+        }
+        row.settled_dijkstra += settled;
+        return outside;
+    }
+
+    /// One `DIJKSTRA` job per source in `round_sources[begin, end)`, each on its own cube's fallback
+    /// core after `dep`, executed here. The next `SHELL_FUSE` waits for all of them.
+    void spawn_sweeps(size_t begin, size_t end, uint32_t dep) {
+        for (size_t at = begin; at < end; at++) {
+            uint32_t u = round_sources[at];
+            uint64_t t0 = tick();
+            uint64_t outside = shell_sweep(u);
+            uint64_t t1 = tick();
+            uint32_t j = add_job(Kind::DIJKSTRA, CoreClass::FB, (int32_t)cube_of_h[u], {dep});
+            jobs[j].measured = t1 - t0;
+            jobs[j].n_items = 1;
+            jobs[j].comp = -1;
+            if (outside) {
+                // The sweep left `P_c`: its frontier is handed to the neighbouring fallback core,
+                // which holds that part of `G`. The work is in `measured` already; the hand-off is
+                // charged as a transfer of the nodes settled outside.
+                jobs[j].link_items = outside;
+                row.n_shell_handoffs++;
+                row.shell_handoff_nodes += outside;
+            }
+            shell_barrier.push_back(j);
+        }
+    }
+
+    void join_group_cold(uint32_t comp) {
+        comp_in_group[comp] = 1;
+        comp_result[comp] = pm::MatchingResult();
+        for (uint32_t at = comp_begin[comp]; at < comp_begin[comp + 1]; at++) {
+            group_members.push_back(comp_members[at]);
+            cold_members.push_back(comp_members[at]);
+        }
+        row.n_cold_comps++;
+    }
+
+    /// `SHELL_FUSE`: the step on the shared `H` instance, as in `fusion_lb_profiler`.
+    TimelineStatus shell_fuse() {
+        pm::Mwpm& mwpm = hmwpm();
+        if (mwpm.flooder.edge_mask != nullptr) {
+            mwpm.flooder.edge_mask = nullptr;
+            mwpm.flooder.edge_mask_offsets = nullptr;
+        }
+        for (const ShellCandidate& e : candidates) {
+            bool v_in = in_round(e.v);
+            pm::weight_int c_v = v_in ? cap_next[e.v] : cap_of[e.v];
+            if (e.w > cap_next[e.u] + c_v)
+                continue;
+            if (v_in && e.v < e.u)
+                continue;
+            fus::insert_edge(mwpm, e.u, e.v, e.w, e.obs);
+            row.n_shell_edges++;
+            if (!comp_in_group[comp_of[e.v]])
+                join_group_cold(comp_of[e.v]);
+        }
+        fus::align_clock_for_new_growth(mwpm);
+        for (uint32_t u : round_sources) {
+            cap_of[u] = cap_next[u];
+            cap_max = std::max(cap_max, cap_of[u]);
+            if (found_boundary_w[u] < w_boundary[u]) {
+                w_boundary[u] = found_boundary_w[u];
+                obs_boundary[u] = found_boundary_obs[u];
+            }
+            pm::weight_int want = std::min(w_boundary[u], cap_of[u]);
+            bool dummy = want < w_boundary[u];
+            bnd[u] = want;
+            via_dummy[u] = dummy ? 1 : 0;
+            fus::set_boundary_and_release(mwpm, u, want, dummy ? (pm::obs_int)0 : obs_boundary[u]);
+        }
+        std::sort(cold_members.begin(), cold_members.end());
+        for (uint32_t v : cold_members)
+            fus::inject_detection_event(mwpm, T_int, v);
+        cold_members.clear();
+        row.n_shell_sources += (uint32_t)round_sources.size();
+        round_sources.clear();
+        candidates.clear();
+        round_epoch++;
+        row.shell_rounds++;
+        TimelineStatus status = fus::run_until_settled(mwpm);
+#ifndef NDEBUG
+        const char* why = nullptr;
+        if (!fus::shell_feasibility_holds(mwpm, group_members.data(), group_members.size(), &why))
+            dbg_feasibility_violations++;
+#endif
+        return status;
+    }
+
+    /// Everything after the seam fusions, with `--fallback shell`: each component's certificate
+    /// (extracting it at once when it holds), and the shell steps. Returns the jobs `G_COMBINE`
+    /// waits for.
+    std::vector<uint32_t> run_shells() {
+        pm::Mwpm& mwpm = hmwpm();
+        for (uint32_t v = 0; v < n; v++) {
+            cap_of[v] = cap_weight;
+            moved_charged[v] = 0;
+        }
+        cap_max = cap_weight;
+        round_sources.clear();
+        candidates.clear();
+        round_epoch++;
+        group_members.clear();
+        cold_members.clear();
+        group_checks.clear();
+        shell_barrier.clear();
+        group_result = pm::MatchingResult();
+        unresolved = false;
+        for (uint32_t comp = 0; comp < n_comps; comp++) {
+            comp_in_group[comp] = 0;
+            comp_result[comp] = pm::MatchingResult();
+        }
+        std::vector<uint32_t> combine;
+
+        // ---- PREDICT, per cube, from time zero
+        for (uint32_t c = 0; c < N; c++) {
+            uint64_t t0 = tick();
+            predict_cube(c, scratch2);
+            uint64_t t1 = tick();
+            uint32_t j = add_job(Kind::PREDICT, CoreClass::FB, (int32_t)c, {job_accel[c]});
+            jobs[j].measured = t1 - t0;
+            jobs[j].n_items = hoff[c + 1] - hoff[c];
+            shell_barrier.push_back(j);
+            size_t begin = round_sources.size();
+            add_sources(scratch2);
+            row.n_predicted += (uint32_t)(round_sources.size() - begin);
+            spawn_sweeps(begin, round_sources.size(), j);
+        }
+
+        // ---- the certificate of every component, read before anything is extracted
+        std::vector<uint8_t> cube_escalated(N, 0);
+        for (uint32_t comp = 0; comp < n_comps; comp++) {
+            uint32_t t = tree_of_piece(piece_of[comp_members[comp_begin[comp]]]);
+            while (tree_parent[t] != NONE)
+                t = tree_parent[t];
+            uint32_t root_job = job_of_node[t];
+            uint64_t t0 = tick();
+            scratch.clear();
+            collect_defects(t, scratch);
+            cap_scratch.clear();
+            fus::find_cap_matches(mwpm, scratch.data(), scratch.size(), via_dummy.data(), cap_scratch);
+            bool certified = cap_scratch.empty();
+            size_t begin = round_sources.size();
+            if (certified) {
+                comp_result[comp] = fus::extract_root(mwpm, scratch.data(), scratch.size());
+            } else {
+                comp_in_group[comp] = 1;
+                group_members.insert(group_members.end(), scratch.begin(), scratch.end());
+                add_sources(cap_scratch);
+            }
+            uint64_t t1 = tick();
+            uint32_t j = add_job(Kind::EXTRACT, CoreClass::SOLVER, (int32_t)tree_cube[t], {root_job});
+            set_bind(j, {root_job});
+            jobs[j].measured = t1 - t0;
+            jobs[j].comp = (int32_t)comp;
+            jobs[j].n_items = (uint32_t)scratch.size();
+            jobs[j].status = certified ? ST_COMPLETE : ST_TRUNCATED;
+            combine.push_back(j);
+            shell_barrier.push_back(j);
+            if (!certified) {
+                row.n_cap_matched += (uint32_t)cap_scratch.size();
+                row.n_trunc_components++;
+                for (uint32_t v : cap_scratch)
+                    cube_escalated[cube_of_h[v]] = 1;
+                spawn_sweeps(begin, round_sources.size(), j);
+            }
+        }
+        for (uint32_t c = 0; c < N; c++)
+            row.n_cubes_truncated += cube_escalated[c];
+        if (row.n_trunc_components)
+            row.trunc_where = 4;
+
+        // ---- the shell steps, each behind the global manager's barrier
+        while (!round_sources.empty()) {
+            if (row.shell_rounds >= max_shell_rounds) {
+                unresolved = true;
+                break;
+            }
+            uint32_t host = cube_of_h[round_sources[0]];
+            uint64_t t0 = tick();
+            shell_fuse();
+            uint64_t t1 = tick();
+            uint32_t j = add_job(Kind::SHELL_FUSE, CoreClass::SOLVER, (int32_t)host, shell_barrier);
+            jobs[j].measured = t1 - t0;
+            jobs[j].dispatcher = (int32_t)N;
+            jobs[j].n_items = (uint32_t)group_members.size();
+            jobs[j].comp = -1;
+            // The group is hosted on one cube's solver; every defect of it that lives elsewhere is
+            // moved there once.
+            uint64_t moved = 0;
+            for (uint32_t v : group_members) {
+                if (cube_of_h[v] != host && !moved_charged[v]) {
+                    moved_charged[v] = 1;
+                    moved++;
+                }
+            }
+            jobs[j].link_items = moved;
+            row.n_moved_defects += (uint32_t)moved;
+
+            uint64_t c0 = tick();
+            cap_scratch.clear();
+            fus::find_cap_matches(mwpm, group_members.data(), group_members.size(), via_dummy.data(), cap_scratch);
+            bool certified = cap_scratch.empty();
+            size_t begin = round_sources.size();
+            if (certified)
+                group_result = fus::extract_root(mwpm, group_members.data(), group_members.size());
+            else
+                add_sources(cap_scratch);
+            uint64_t c1 = tick();
+            uint32_t jc = add_job(Kind::EXTRACT, CoreClass::SOLVER, (int32_t)host, {j});
+            set_bind(jc, {j});
+            jobs[jc].measured = c1 - c0;
+            jobs[jc].comp = -1;
+            jobs[jc].n_items = (uint32_t)group_members.size();
+            jobs[jc].status = certified ? ST_COMPLETE : ST_TRUNCATED;
+            group_checks.push_back(jc);
+            shell_barrier.clear();
+            shell_barrier.push_back(jc);
+            if (!certified)
+                spawn_sweeps(begin, round_sources.size(), jc);
+        }
+        if (!group_checks.empty())
+            combine.push_back(group_checks.back());
+        row.unresolved = unresolved ? 1 : 0;
+
+        result = group_result;
+        for (uint32_t comp = 0; comp < n_comps; comp++)
+            if (!comp_in_group[comp])
+                result += comp_result[comp];
+        return combine;
     }
 
     /// Deviation 5: adjacent truncated cubes, and cubes sharing an unfinished component, form one
@@ -3760,8 +4262,11 @@ struct ShotRunner {
                     break;
                 case Kind::FB_PHASE1:
                 case Kind::FB_OBSTACLES:
+                case Kind::PREDICT:
+                case Kind::DIJKSTRA:
                     bucket = &row.cp_fb;
                     break;
+                case Kind::SHELL_FUSE:
                 case Kind::P2_RELEASE:
                 case Kind::P2_CLOSURE:
                 case Kind::P2_RESUME:
@@ -3791,7 +4296,8 @@ void write_shot_header(std::ofstream& out) {
            "n_released_g,n_released_h,n_moved_defects,p2_conflict,n_pieces,n_fusions,n_seam_fusions,t_spec_ns,"
            "t_fb_max_ns,t_p2_ns,t_sys_ns,t_strip_pm_ns,t_global_escalate_ns,t_cube_pm_max_ns,cp_accel,cp_mgr,"
            "cp_leaf,cp_fuse,cp_seam,cp_extract,cp_gm,cp_fb,cp_p2,cp_link,cp_idle,weight,ref_weight,obs_xor,"
-           "ref_obs\n";
+           "ref_obs,n_cap_matched,shell_rounds,unresolved,n_shell_sources,n_predicted,n_shell_edges,n_cold_comps,"
+           "settled_dijkstra,n_shell_handoffs,shell_handoff_nodes\n";
 }
 
 void write_shot_row(std::ofstream& out, const ShotRow& r) {
@@ -3807,7 +4313,10 @@ void write_shot_row(std::ofstream& out, const ShotRow& r) {
         << ',' << r.t_global_escalate_ns << ',' << r.t_cube_pm_max_ns << ',' << r.cp_accel << ',' << r.cp_mgr << ','
         << r.cp_leaf << ',' << r.cp_fuse << ',' << r.cp_seam << ',' << r.cp_extract << ',' << r.cp_gm << ','
         << r.cp_fb << ',' << r.cp_p2 << ',' << r.cp_link << ',' << r.cp_idle << ',' << r.weight << ','
-        << r.ref_weight << ',' << r.obs_xor << ',' << r.ref_obs << '\n';
+        << r.ref_weight << ',' << r.obs_xor << ',' << r.ref_obs << ',' << r.n_cap_matched << ',' << r.shell_rounds
+        << ',' << (int)r.unresolved << ',' << r.n_shell_sources << ',' << r.n_predicted << ',' << r.n_shell_edges
+        << ',' << r.n_cold_comps << ',' << r.settled_dijkstra << ',' << r.n_shell_handoffs << ','
+        << r.shell_handoff_nodes << '\n';
 }
 
 void write_jobs(std::ofstream& out, const ShotRunner& runner, uint64_t shot) {
@@ -3914,6 +4423,9 @@ void write_aggregate(std::ofstream& out, const Options& options, const std::vect
     out << "  \"link_ns\": " << fmt_g(options.link_ns) << ",\n";
     out << "  \"sort_edges\": " << (options.sort_edges ? "true" : "false") << ",\n";
     out << "  \"verify\": " << (options.verify ? "true" : "false") << ",\n";
+    out << "  \"fallback\": \"" << (options.shell ? "shell" : "local") << "\",\n";
+    out << "  \"shell_step\": " << fmt_g(options.shell_step) << ",\n";
+    out << "  \"max_shell_rounds\": " << options.max_shell_rounds << ",\n";
     out << "  \"t_spec_over\": \"non-truncated shots only (t_spec_ns is 0 on a truncated row)\",\n";
     out << "  \"cells\": [\n";
     for (size_t i = 0; i < cells.size(); i++) {
@@ -3964,6 +4476,16 @@ void write_aggregate(std::ofstream& out, const Options& options, const std::vect
         write_hist(out, "n_reset_defects_hist", c.reset_defects_hist);
         out << "      \"handoff_events\": " << c.handoff_events << ", \"shots_with_handoff\": " << c.shots_with_handoff
             << ", \"omega_cubes_gt3\": " << c.omega_cubes_gt3 << ", \"p2_conflicts\": " << c.p2_conflicts << ",\n";
+        out << "      \"unresolved\": " << c.unresolved << ",\n";
+        write_hist(out, "shell_rounds_hist", c.shell_rounds_hist);
+        out << "      \"shell_means\": {\"n_cap_matched\": " << fmt_g((double)c.cap_matched_sum / shots)
+            << ", \"n_shell_sources\": " << fmt_g((double)c.shell_sources_sum / shots)
+            << ", \"n_predicted\": " << fmt_g((double)c.predicted_sum / shots)
+            << ", \"n_shell_edges\": " << fmt_g((double)c.shell_edges_sum / shots)
+            << ", \"n_cold_comps\": " << fmt_g((double)c.cold_comps_sum / shots)
+            << ", \"settled_dijkstra\": " << fmt_g((double)c.settled_dijkstra_sum / shots)
+            << ", \"n_shell_handoffs\": " << fmt_g((double)c.shell_handoffs_sum / shots)
+            << ", \"shell_handoff_nodes\": " << fmt_g((double)c.shell_handoff_nodes_sum / shots) << "},\n";
         out << "      \"verify_shots\": " << c.verify_shots << ", \"weight_mismatches\": " << c.weight_mismatches
             << ", \"obs_mismatches\": " << c.obs_mismatches
             << ", \"first_weight_mismatch_shot\": " << c.first_weight_mismatch_shot << ",\n";
@@ -4006,6 +4528,15 @@ uint64_t row_digest(const ShotRow& r) {
     d.add(r.n_reset_defects);
     d.add(r.n_obstacles);
     d.add(r.n_promotions);
+    d.add(r.n_cap_matched);
+    d.add(r.shell_rounds);
+    d.add(r.unresolved);
+    d.add(r.n_shell_sources);
+    d.add(r.n_predicted);
+    d.add(r.n_shell_edges);
+    d.add(r.n_cold_comps);
+    d.add(r.settled_dijkstra);
+    d.add(r.n_shell_handoffs);
     d.add(r.n_handoff);
     d.add(r.n_released_g);
     d.add(r.n_pieces);
@@ -4132,7 +4663,7 @@ void run_all(const Options& options, std::ofstream& log, bool interactive) {
 
                     for (double T : options.horizons) {
                         C.decoder->set_horizon(T * C.unit);
-                        C.fusion.attach(C.shared->mwpm, C.g.n, C.decoder->horizon);
+                        C.fusion.attach(C.shared->mwpm, C.g.n, C.decoder->horizon, /*cap_as_boundary=*/options.shell);
                         for (double W : options.slab_widths) {
                             double preload = options.preload_width > 0 ? options.preload_width : std::max(2 * W, W + 2 * T);
                             int64_t W_int = to_time_units(W * C.unit, C.g.normalising_constant);
@@ -4230,7 +4761,18 @@ void run_all(const Options& options, std::ofstream& log, bool interactive) {
                                 runner.sort_by_weight = options.sort_edges;
                                 runner.accel_ns = options.accel_ns;
                                 runner.link_ns = options.link_ns;
+                                runner.shell = options.shell;
+                                runner.cap_weight = (pm::weight_int)T_int;
+                                // On the same even lattice as `T` and every edge weight.
+                                runner.shell_step = (pm::weight_int)std::max<int64_t>(
+                                    2, to_time_units(options.shell_step * C.unit, C.g.normalising_constant));
+                                runner.max_shell_rounds = (uint32_t)options.max_shell_rounds;
                                 runner.configure(C.g.n);
+                                if (options.shell)
+                                    log << "  shell_step=" << options.shell_step
+                                        << " shell_step_int=" << runner.shell_step
+                                        << " max_shell_rounds=" << options.max_shell_rounds
+                                        << " g_w_min=" << C.g.w_min << "\n";
 
                                 log << "  cell " << label << " started=" << stamp() << "\n";
                                 log.flush();
@@ -4316,6 +4858,17 @@ void run_all(const Options& options, std::ofstream& log, bool interactive) {
                                         agg.t2_sum += r.n_t2;
                                         agg.closure_sum += r.n_closure_steps;
                                         agg.stray_events += runner.teardown.stray_events;
+                                        agg.unresolved += r.unresolved;
+                                        agg.shell_rounds_hist[std::min<size_t>(r.shell_rounds,
+                                                                               agg.shell_rounds_hist.size() - 1)]++;
+                                        agg.cap_matched_sum += r.n_cap_matched;
+                                        agg.shell_sources_sum += r.n_shell_sources;
+                                        agg.predicted_sum += r.n_predicted;
+                                        agg.shell_edges_sum += r.n_shell_edges;
+                                        agg.cold_comps_sum += r.n_cold_comps;
+                                        agg.settled_dijkstra_sum += r.settled_dijkstra;
+                                        agg.shell_handoffs_sum += r.n_shell_handoffs;
+                                        agg.shell_handoff_nodes_sum += r.shell_handoff_nodes;
                                         if (options.verify) {
                                             agg.verify_shots++;
                                             if (r.weight != r.ref_weight) {
